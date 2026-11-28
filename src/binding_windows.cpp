@@ -14,6 +14,7 @@
 #include <memory>      // For std::unique_ptr, std::addressof
 #include <cstddef>
 #include <cctype>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <mutex>
@@ -6877,7 +6878,96 @@ Napi::Value LaunchCuiShell(const Napi::CallbackInfo& info)
     return Napi::Boolean::New(env, true);
 }
 
-// 模块初始化
+namespace {
+struct AcrylicAccentPolicy {
+    int state;
+    int flags;
+    DWORD gradientColor;
+    int animationId;
+};
+
+struct AcrylicCompositionAttributeData {
+    int attribute;
+    void* data;
+    UINT size;
+};
+
+/**
+ * 读取属于当前进程的窗口句柄，不允许操作其他进程的窗口。
+ * @param value Electron 返回的 HWND Buffer。
+ * @returns 有效的本进程窗口句柄，无效输入返回 nullptr。
+ */
+HWND ReadOwnWindowHandle(const Napi::Value& value) {
+    if (!value.IsBuffer()) return nullptr;
+
+    // 按指针宽度读取句柄，避免经由 JS Number 转换。
+    const auto handle = value.As<Napi::Buffer<unsigned char>>();
+    HWND hwnd = nullptr;
+    if (handle.Length() != sizeof(hwnd)) return nullptr;
+    std::memcpy(&hwnd, handle.Data(), sizeof(hwnd));
+
+    // 只接受仍存活且属于本进程的窗口。
+    DWORD processId = 0;
+    if (!GetWindowThreadProcessId(hwnd, &processId) || processId != GetCurrentProcessId()) {
+        return nullptr;
+    }
+    return hwnd;
+}
+
+/**
+ * 为当前进程的 Electron 宿主窗口应用 Windows Acrylic Accent。
+ * @param info 包含 HWND 的 Buffer 和深色模式布尔值。
+ * @returns Windows 接受材质设置时返回 true。
+ */
+Napi::Value SetNativeWindowAcrylic(const Napi::CallbackInfo& info) {
+    const auto env = info.Env();
+    if (info.Length() < 2 || !info[1].IsBoolean()) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    // 校验句柄后再提交材质设置。
+    const HWND hwnd = ReadOwnWindowHandle(info[0]);
+    if (!hwnd) return Napi::Boolean::New(env, false);
+
+    // 动态解析 API，入口不存在时让宿主使用实色背景。
+    using SetCompositionAttribute = BOOL(WINAPI*)(HWND, const AcrylicCompositionAttributeData*);
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    const auto setAttribute = user32 ? reinterpret_cast<SetCompositionAttribute>(
+        GetProcAddress(user32, "SetWindowCompositionAttribute")) : nullptr;
+    if (!setAttribute) return Napi::Boolean::New(env, false);
+
+    // 使用 Acrylic Blur Behind，仅由页面控制叠加色的不透明度。
+    constexpr int kAccentPolicy = 19;
+    constexpr int kAcrylicBlurBehind = 4;
+    constexpr int kAccentFlags = 4;
+    const bool dark = info[1].As<Napi::Boolean>().Value();
+    AcrylicAccentPolicy policy{kAcrylicBlurBehind, kAccentFlags, dark ? 0x00000000UL : 0x00FFFFFFUL, 0};
+    AcrylicCompositionAttributeData data{kAccentPolicy, &policy, sizeof(policy)};
+    return Napi::Boolean::New(env, setAttribute(hwnd, &data) != FALSE);
+}
+
+/**
+ * 请求 Windows 重新计算宿主窗口的边框及客户区。
+ * @param info 包含 HWND 的 Buffer。
+ * @returns Windows 接受刷新时返回 true，窗口无效或刷新失败时返回 false。
+ */
+Napi::Value SetNativeWindowFrameChanged(const Napi::CallbackInfo& info) {
+    const auto env = info.Env();
+    const HWND hwnd = info.Length() > 0 ? ReadOwnWindowHandle(info[0]) : nullptr;
+    if (!hwnd) return Napi::Boolean::New(env, false);
+
+    // 仅刷新非客户区，不移动、缩放、激活或调整窗口层级。
+    constexpr UINT flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    return Napi::Boolean::New(env, SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, flags) != FALSE);
+}
+} // namespace
+
+/**
+ * 注册 Windows 原生模块的导出接口。
+ * @param env 当前 N-API 环境。
+ * @param exports 模块导出对象。
+ * @returns 注册完成的导出对象。
+ */
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     // 应用 ZTOOLS_LOG_LEVEL 环境变量（须在其他日志写入前调用）
     ztools_log::InitFromEnv();
@@ -6891,6 +6981,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("stopWindowMonitor", Napi::Function::New(env, StopWindowMonitor));
     exports.Set("getActiveWindow", Napi::Function::New(env, GetActiveWindowInfo));
     exports.Set("activateWindow", Napi::Function::New(env, ActivateWindow));
+    exports.Set("setNativeWindowAcrylic", Napi::Function::New(env, SetNativeWindowAcrylic));
+    exports.Set("setNativeWindowFrameChanged", Napi::Function::New(env, SetNativeWindowFrameChanged));
     exports.Set("simulatePaste", Napi::Function::New(env, SimulatePaste));
     exports.Set("simulateKeyboardTap", Napi::Function::New(env, SimulateKeyboardTap));
     exports.Set("simulateMouseMove", Napi::Function::New(env, SimulateMouseMove));
