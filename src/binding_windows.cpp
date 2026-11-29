@@ -6960,6 +6960,23 @@ Napi::Value SetNativeWindowFrameChanged(const Napi::CallbackInfo& info) {
     constexpr UINT flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
     return Napi::Boolean::New(env, SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, flags) != FALSE);
 }
+
+/**
+ * 为本进程的宿主窗口显式请求 Win11 原生圆角。
+ * @param info 包含 Electron 返回的 HWND Buffer。
+ * @returns DWM 接受设置时返回 true；不支持或句柄无效时返回 false。
+ */
+Napi::Value SetNativeWindowRoundedCorners(const Napi::CallbackInfo& info) {
+    const auto env = info.Env();
+    const HWND hwnd = info.Length() > 0 ? ReadOwnWindowHandle(info[0]) : nullptr;
+    if (!hwnd) return Napi::Boolean::New(env, false);
+
+    // 仅指定圆角偏好，保留 DWM 自身的显示和隐藏过渡。
+    const DWM_WINDOW_CORNER_PREFERENCE preference = DWMWCP_ROUND;
+    const HRESULT result = DwmSetWindowAttribute(
+        hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference, sizeof(preference));
+    return Napi::Boolean::New(env, SUCCEEDED(result));
+}
 } // namespace
 
 /**
@@ -6983,6 +7000,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("activateWindow", Napi::Function::New(env, ActivateWindow));
     exports.Set("setNativeWindowAcrylic", Napi::Function::New(env, SetNativeWindowAcrylic));
     exports.Set("setNativeWindowFrameChanged", Napi::Function::New(env, SetNativeWindowFrameChanged));
+    exports.Set("setNativeWindowRoundedCorners", Napi::Function::New(env, SetNativeWindowRoundedCorners));
     exports.Set("simulatePaste", Napi::Function::New(env, SimulatePaste));
     exports.Set("simulateKeyboardTap", Napi::Function::New(env, SimulateKeyboardTap));
     exports.Set("simulateMouseMove", Napi::Function::New(env, SimulateMouseMove));
