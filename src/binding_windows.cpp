@@ -1021,6 +1021,29 @@ Napi::Value ActivateWindow(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(env, activated);
 }
 
+/**
+ * 将窗口级焦点交还给唤出前的窗口，保留该应用自己的子控件焦点。
+ * @param info JavaScript 传入的原窗口 HWND 和 PID。
+ * @returns Windows 接受前台切换请求时为 true。
+ */
+static Napi::Value RestoreForegroundWindow(const Napi::CallbackInfo& info) {
+    const auto env = info.Env();
+    if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsNumber()) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    // 确认窗口仍属于捕获时的进程，避免窗口销毁后复用的 HWND 指向其他应用。
+    const auto hwnd = reinterpret_cast<HWND>(info[0].As<Napi::Number>().Int64Value());
+    const DWORD expectedPid = info[1].As<Napi::Number>().Uint32Value();
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(hwnd, &pid) || pid != expectedPid || !IsWindowVisible(hwnd)) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    // 让目标应用自己恢复键盘焦点，不用 SetFocus 将焦点移到顶层窗口。
+    return Napi::Boolean::New(env, GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd));
+}
+
 // ==================== 剪贴板文件功能 ====================
 
 // 获取剪贴板中的文件列表
@@ -6915,6 +6938,75 @@ HWND ReadOwnWindowHandle(const Napi::Value& value) {
 }
 
 /**
+ * 在原前台线程的输入队列中同步显示并激活本进程的指定窗口。
+ * @param info 包含 HWND 的 Buffer 和可选的同步显示回调。
+ * @returns 分离输入队列后指定窗口仍是前台窗口时返回 true。
+ * @throws 显示回调抛出的 JavaScript 异常。
+ */
+Napi::Value ActivateOwnWindow(const Napi::CallbackInfo& info) {
+    const auto env = info.Env();
+    const HWND hwnd = info.Length() > 0 ? ReadOwnWindowHandle(info[0]) : nullptr;
+    const DWORD currentThreadId = GetCurrentThreadId();
+    if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) != currentThreadId ||
+        GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    const auto show = info[1];
+    const bool hasShowCallback = show.IsFunction();
+    if (!hasShowCallback && !show.IsUndefined()) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    // 在显示前捕获原前台窗口，避免显示改变前台后才读取输入线程。
+    const HWND originalForeground = GetForegroundWindow();
+    const DWORD foregroundThreadId = originalForeground
+        ? GetWindowThreadProcessId(originalForeground, nullptr) : 0;
+    {
+        // 限定输入队列共享的范围，回调抛错或窗口失效时也会分离。
+        const struct ScopedInputAttachment {
+            DWORD currentThreadId;
+            DWORD foregroundThreadId;
+            bool attached;
+
+            ~ScopedInputAttachment() {
+                if (attached) AttachThreadInput(currentThreadId, foregroundThreadId, FALSE);
+            }
+        } attachment{currentThreadId, foregroundThreadId,
+                     foregroundThreadId != 0 && foregroundThreadId != currentThreadId &&
+                         AttachThreadInput(currentThreadId, foregroundThreadId, TRUE)};
+
+        if (hasShowCallback) {
+            // 保留原始的 JS 异常值，让 N-API 在分离输入队列后将其交还给调用方。
+            const napi_status status = napi_call_function(env, env.Undefined(), show, 0, nullptr, nullptr);
+            if (status != napi_ok) {
+                if (!env.IsExceptionPending()) Napi::Error::New(env).ThrowAsJavaScriptException();
+                return {};
+            }
+        }
+
+        // 显示回调可能销毁或隐藏窗口，操作前重新核对线程、顶层窗口和可见性。
+        if (GetWindowThreadProcessId(hwnd, nullptr) != currentThreadId ||
+            GetAncestor(hwnd, GA_ROOT) != hwnd || !IsWindowVisible(hwnd)) {
+            return Napi::Boolean::New(env, false);
+        }
+
+        // 窗口已在前台时保留其子控件焦点。
+        if (GetForegroundWindow() != hwnd) {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            // 仅在调用方发起的重试中补上当前输入队列的激活和焦点请求。
+            if (!hasShowCallback && GetForegroundWindow() != hwnd) {
+                SetActiveWindow(hwnd);
+                if (GetForegroundWindow() != hwnd) SetFocus(hwnd);
+            }
+        }
+    }
+
+    return Napi::Boolean::New(env, GetForegroundWindow() == hwnd);
+}
+
+/**
  * 为当前进程的 Electron 宿主窗口应用 Windows Acrylic Accent。
  * @param info 包含 HWND 的 Buffer 和深色模式布尔值。
  * @returns Windows 接受材质设置时返回 true。
@@ -6977,6 +7069,42 @@ Napi::Value SetNativeWindowRoundedCorners(const Napi::CallbackInfo& info) {
         hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference, sizeof(preference));
     return Napi::Boolean::New(env, SUCCEEDED(result));
 }
+
+/**
+ * 临时遮住搜索宿主，在 DWM 提交可见帧后恢复系统窗口过渡。
+ * @param info 包含本进程的 HWND Buffer 和遮挡状态。
+ * @returns 样式切换成功时返回 true；已有分层样式的窗口不接管。
+ */
+Napi::Value SetNativeWindowRevealMask(const Napi::CallbackInfo& info) {
+    const auto env = info.Env();
+    if (info.Length() < 2 || !info[1].IsBoolean()) return Napi::Boolean::New(env, false);
+    const HWND hwnd = ReadOwnWindowHandle(info[0]);
+    if (!hwnd) return Napi::Boolean::New(env, false);
+
+    const bool masked = info[1].As<Napi::Boolean>().Value();
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const bool layered = (style & WS_EX_LAYERED) != 0;
+    if (masked == layered) return Napi::Boolean::New(env, !masked);
+
+    if (masked) {
+        // 只在普通宿主上临时加分层样式，失败时恢复原样式并直接显示。
+        SetLastError(ERROR_SUCCESS);
+        if (!SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED) &&
+            GetLastError() != ERROR_SUCCESS) {
+            return Napi::Boolean::New(env, false);
+        }
+        if (SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)) {
+            return Napi::Boolean::New(env, true);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+        return Napi::Boolean::New(env, false);
+    }
+
+    // 让 DWM 先合成已就绪的内容，避免同步切换样式时呈现半帧。
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    if (IsWindowVisible(hwnd)) DwmFlush();
+    return Napi::Boolean::New(env, SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED) != 0);
+}
 } // namespace
 
 /**
@@ -6998,9 +7126,12 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("stopWindowMonitor", Napi::Function::New(env, StopWindowMonitor));
     exports.Set("getActiveWindow", Napi::Function::New(env, GetActiveWindowInfo));
     exports.Set("activateWindow", Napi::Function::New(env, ActivateWindow));
+    exports.Set("activateOwnWindow", Napi::Function::New(env, ActivateOwnWindow));
+    exports.Set("restoreForegroundWindow", Napi::Function::New(env, RestoreForegroundWindow));
     exports.Set("setNativeWindowAcrylic", Napi::Function::New(env, SetNativeWindowAcrylic));
     exports.Set("setNativeWindowFrameChanged", Napi::Function::New(env, SetNativeWindowFrameChanged));
     exports.Set("setNativeWindowRoundedCorners", Napi::Function::New(env, SetNativeWindowRoundedCorners));
+    exports.Set("setNativeWindowRevealMask", Napi::Function::New(env, SetNativeWindowRevealMask));
     exports.Set("simulatePaste", Napi::Function::New(env, SimulatePaste));
     exports.Set("simulateKeyboardTap", Napi::Function::New(env, SimulateKeyboardTap));
     exports.Set("simulateMouseMove", Napi::Function::New(env, SimulateMouseMove));
