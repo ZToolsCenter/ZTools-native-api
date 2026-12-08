@@ -1,3 +1,4 @@
+#include <CoreGraphics/CoreGraphics.h>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -7,6 +8,7 @@
 #include <atomic>
 #include <unistd.h>  // For usleep
 
+#include "clipboard_mac.h"
 #include "provider_bridge.h"
 #include "logger_binding.h"
 
@@ -82,7 +84,9 @@ static StopColorPickerFunc stopColorPickerFunc = nullptr;
 static FetchFileIconFunc fetchFileIconFunc = nullptr;
 static GetAllFinderWindowsFunc getAllFinderWindowsFunc = nullptr;
 static SetAddressBarFunc setAddressBarFunc = nullptr;
-static bool g_isPaused = false; // 剪贴板监控暂停状态
+static std::atomic<bool> g_isPaused{false}; // 剪贴板监控暂停状态
+
+static std::atomic<bool> g_selectionCaptureInProgress{false};
 
 // 截图模块（Swift 实现，见 src/screenshot/macos/ScreenshotMac.swift）
 static napi_threadsafe_function screenshotTsfn = nullptr;   // 截图结果回调线程安全函数
@@ -162,7 +166,7 @@ void CallJs(napi_env env, napi_value js_callback, void *context, void *data) {
 
 // Swift 回调 -> 推送到线程安全队列
 void OnClipboardChanged() {
-  if (tsfn != nullptr && !g_isPaused) {
+  if (tsfn != nullptr && !g_isPaused && !g_selectionCaptureInProgress) {
     ZLOG_DEBUG("clipboard", "changed -> notify JS");
     // 不需要传递数据
     napi_call_threadsafe_function(tsfn, nullptr, napi_tsfn_nonblocking);
@@ -467,254 +471,123 @@ Napi::Value SetClipboardPollingBoost(const Napi::CallbackInfo &info) {
   return env.Undefined();
 }
 
-// ==================== 获取选中内容（Mac 实现）====================
-
-// 注意：以下函数使用 popen 调用外部命令（pbpaste, osascript）来操作剪贴板
-//
-// 性能考虑：
-// - 这些是低频操作（用户主动触发 getSelectedContent 时才调用）
-// - 相比高频的剪贴板监控（已由 Swift 库处理），性能影响可接受
-//
-// 未来优化方向：
-// - 将此文件重命名为 .mm 并使用 Objective-C++ 直接调用 NSPasteboard API
-// - 或在 Swift 库中实现这些功能并通过 FFI 调用
-//
-// 当前实现的优点：
-// - 简单可维护，无需额外的 Objective-C++ 编译配置
-// - 与 Swift 库保持清晰的职责分离
-
-// 获取剪贴板文本内容
-std::string GetPasteboardText() {
-  FILE* pipe = popen("pbpaste", "r");
-  if (!pipe) return "";
-
-  std::string result;
-  char buffer[256];
-  while (fgets(buffer, sizeof(buffer), pipe)) {
-    result += buffer;
-  }
-  pclose(pipe);
-  return result;
+/**
+ * 执行已取得独占权的剪贴板采集，并给监控留出处理恢复通知的时间。
+ * @param monitorActive 调用时剪贴板监控是否启用。
+ * @returns 原生取词结果。
+ */
+MacClipboardCapture CaptureAndReleaseClipboard(bool monitorActive) {
+  auto capture = CaptureSelectedContentMac(simulateKeyboardTapFunc);
+  if (monitorActive) usleep(50000);
+  g_selectionCaptureInProgress = false;
+  return capture;
 }
 
-// 获取剪贴板文件列表
-std::vector<std::string> GetPasteboardFiles() {
-  std::vector<std::string> result;
-
-  // 先检查剪贴板是否真的包含文件 URL 类型，避免普通文本被 AppleScript 强制转成伪路径。
-  FILE* infoPipe = popen("osascript -e 'clipboard info'", "r");
-  if (!infoPipe) return result;
-
-  bool hasFileUrl = false;
-  char infoBuffer[1024];
-  while (fgets(infoBuffer, sizeof(infoBuffer), infoPipe)) {
-    std::string line = infoBuffer;
-    if (line.find("«class furl»") != std::string::npos) {
-      hasFileUrl = true;
-      break;
-    }
-  }
-  pclose(infoPipe);
-
-  if (!hasFileUrl) {
-    return result;
-  }
-
-  // 使用 osascript 获取文件列表
-  FILE* pipe = popen("osascript -e 'try' -e 'set theList to (the clipboard as «class furl») as list' -e 'set output to \"\"' -e 'repeat with aFile in theList' -e 'set output to output & POSIX path of aFile & linefeed' -e 'end repeat' -e 'return output' -e 'end try'", "r");
-  if (!pipe) return result;
-
-  char buffer[1024];
-  while (fgets(buffer, sizeof(buffer), pipe)) {
-    std::string line = buffer;
-    // 移除换行符
-    if (!line.empty() && line[line.length() - 1] == '\n') {
-      line.erase(line.length() - 1);
-    }
-    if (!line.empty()) {
-      result.push_back(line);
-    }
-  }
-  pclose(pipe);
-  return result;
-}
-
-// 获取剪贴板图像（base64 PNG）
-std::string GetPasteboardImage() {
-  // 使用临时文件保存图像
-  std::string tmpFile = "/tmp/ztools_clipboard_image.png";
-
-  // 使用 osascript 保存剪贴板图像为 PNG
-  std::string cmd = "osascript -e 'try' -e 'set imgData to the clipboard as «class PNGf»' -e 'set outFile to open for access POSIX file \"" + tmpFile + "\" with write permission' -e 'set eof outFile to 0' -e 'write imgData to outFile' -e 'close access outFile' -e 'end try'";
-  int ret = system(cmd.c_str());
-
-  if (ret != 0) return "";
-
-  // 读取文件并转换为 base64
-  FILE* file = fopen(tmpFile.c_str(), "rb");
-  if (!file) return "";
-
-  fseek(file, 0, SEEK_END);
-  long size = ftell(file);
-  fseek(file, 0, SEEK_SET);
-
-  if (size <= 0) {
-    fclose(file);
-    unlink(tmpFile.c_str());
-    return "";
-  }
-
-  std::vector<unsigned char> buffer(size);
-  fread(buffer.data(), 1, size, file);
-  fclose(file);
-  unlink(tmpFile.c_str());
-
-  // Base64 编码
-  const char* base64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string result;
-  int idx = 0;
-  unsigned char char_array_3[3];
-  unsigned char char_array_4[4];
-
-  for (unsigned char c : buffer) {
-    char_array_3[idx++] = c;
-    if (idx == 3) {
-      char_array_4[0] = (char_array_3[0] & 0xfc) >> 2;
-      char_array_4[1] = ((char_array_3[0] & 0x03) << 4) + ((char_array_3[1] & 0xf0) >> 4);
-      char_array_4[2] = ((char_array_3[1] & 0x0f) << 2) + ((char_array_3[2] & 0xc0) >> 6);
-      char_array_4[3] = char_array_3[2] & 0x3f;
-
-      for (int k = 0; k < 4; k++) {
-        result += base64_chars[char_array_4[k]];
-      }
-      idx = 0;
-    }
-  }
-
-  if (idx) {
-    for (int j = idx; j < 3; j++) {
-      char_array_3[j] = '\0';
-    }
-
-    char_array_4[0] = (char_array_3[0] & 0xfc) >> 2;
-    char_array_4[1] = ((char_array_3[0] & 0x03) << 4) + ((char_array_3[1] & 0xf0) >> 4);
-    char_array_4[2] = ((char_array_3[1] & 0x0f) << 2) + ((char_array_3[2] & 0xc0) >> 6);
-
-    for (int j = 0; j < idx + 1; j++) {
-      result += base64_chars[char_array_4[j]];
-    }
-
-    while (idx++ < 3) {
-      result += '=';
-    }
-  }
-
-  return result;
-}
-
-// 获取选中内容（Mac 实现 - 使用模拟复制）
+/**
+ * 通过同步接口读取当前选区，供现有原生调用方使用。
+ * @param info Node-API 调用上下文。
+ * @returns 捕获到的文本、文件和图像。
+ * @throws Swift 动态库无法加载时报告原生错误。
+ */
 Napi::Value GetSelectedContent(const Napi::CallbackInfo &info) {
   Napi::Env env = info.Env();
-  Napi::Array result = Napi::Array::New(env);
+  if (!LoadSwiftLibrary(env)) return Napi::Array::New(env);
 
-  if (!LoadSwiftLibrary(env)) {
-    return result;
+  Napi::Object diagnostics = info[0].IsObject() ? info[0].As<Napi::Object>() : Napi::Object();
+  // 快捷键后台取词期间，兼容入口也不能发起第二次复制。
+  if (g_selectionCaptureInProgress.exchange(true)) {
+    MacClipboardCapture busy;
+    busy.status = "capture-in-progress";
+    return EncodeSelectedContentMac(env, busy, diagnostics);
+  }
+  return EncodeSelectedContentMac(env, CaptureAndReleaseClipboard(tsfn != nullptr && !g_isPaused),
+                                   diagnostics);
+}
+
+class SelectedContentWorker : public Napi::AsyncWorker {
+public:
+  /**
+   * 保存一次异步采集的返回对象和监控状态。
+   * @param env Node-API 环境。
+   * @param diagnostics JS 线程用于接收诊断的对象。
+   * @param monitorActive 开始时剪贴板监控是否启用。
+   * @returns 本次采集任务。
+   */
+  SelectedContentWorker(Napi::Env env, Napi::Object diagnostics, bool monitorActive)
+      : Napi::AsyncWorker(env), deferred_(Napi::Promise::Deferred::New(env)),
+        diagnostics_(Napi::Persistent(diagnostics)), monitorActive_(monitorActive) {}
+
+  /**
+   * 获取异步结果供主进程等待。
+   * @returns 采集结束时交付选区的 Promise。
+   */
+  Napi::Promise Promise() const { return deferred_.Promise(); }
+
+protected:
+  /**
+   * 在后台线程模拟复制并等待剪贴板，保持 Electron 主线程继续处理系统事件。
+   * @returns 无返回值。
+   */
+  void Execute() override {
+    capture_ = CaptureAndReleaseClipboard(monitorActive_);
   }
 
-  // 暂停监控以防止触发自身事件
-  bool wasMonitoring = (tsfn != nullptr && !g_isPaused);
-  if (wasMonitoring) {
-    g_isPaused = true;
+  /**
+   * 回到 JS 线程交付结果。
+   * @returns 无返回值。
+   */
+  void OnOK() override {
+    deferred_.Resolve(EncodeSelectedContentMac(Env(), capture_, diagnostics_.Value()));
   }
 
-  // 保存原剪贴板内容
-  std::string originalText = GetPasteboardText();
-  std::vector<std::string> originalFiles = GetPasteboardFiles();
-  std::string originalImage = GetPasteboardImage();
+private:
+  Napi::Promise::Deferred deferred_;
+  Napi::ObjectReference diagnostics_;
+  bool monitorActive_;
+  MacClipboardCapture capture_;
+};
 
-  // 清空剪贴板
-  system("pbcopy < /dev/null");
+/**
+ * 启动异步剪贴板取词，避免主线程阻塞模拟按键的投递。
+ * @param info Node-API 调用上下文。
+ * @returns 捕获完成后解析为选区内容的 Promise。
+ * @throws Swift 动态库无法加载时报告原生错误。
+ */
+Napi::Value GetSelectedContentAsync(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+  if (!LoadSwiftLibrary(env)) return env.Undefined();
 
-  // 模拟 Cmd+C（使用 simulateKeyboardTap）
-  if (simulateKeyboardTapFunc != nullptr) {
-    simulateKeyboardTapFunc("c", "meta");
-
-    // 等待剪贴板更新
-    usleep(100000); // 100ms
-
-    // 读取新的剪贴板内容
-    std::string newText = GetPasteboardText();
-    std::vector<std::string> newFiles = GetPasteboardFiles();
-    std::string newImage = GetPasteboardImage();
-
-    uint32_t index = 0;
-
-    // 检查文本
-    if (!newText.empty() && newText != originalText) {
-      Napi::Object item = Napi::Object::New(env);
-      item.Set("type", "text");
-      item.Set("data", newText);
-      result.Set(index++, item);
-    }
-
-    // 检查文件
-    if (!newFiles.empty()) {
-      bool isDifferent = (newFiles.size() != originalFiles.size());
-      if (!isDifferent) {
-        for (size_t i = 0; i < newFiles.size(); i++) {
-          if (newFiles[i] != originalFiles[i]) {
-            isDifferent = true;
-            break;
-          }
-        }
-      }
-
-      if (isDifferent) {
-        Napi::Object item = Napi::Object::New(env);
-        item.Set("type", "file");
-        Napi::Array fileArray = Napi::Array::New(env);
-        for (size_t i = 0; i < newFiles.size(); i++) {
-          fileArray.Set(uint32_t(i), newFiles[i]);
-        }
-        item.Set("data", fileArray);
-        result.Set(index++, item);
-      }
-    }
-
-    // 检查图像
-    if (!newImage.empty() && newImage != originalImage) {
-      Napi::Object item = Napi::Object::New(env);
-      item.Set("type", "image");
-      item.Set("data", newImage);
-      item.Set("format", "png");
-      item.Set("encoding", "base64");
-      result.Set(index++, item);
-    }
+  Napi::Object diagnostics = info[0].IsObject() ? info[0].As<Napi::Object>() : Napi::Object::New(env);
+  if (g_selectionCaptureInProgress.exchange(true)) {
+    MacClipboardCapture busy;
+    busy.status = "capture-in-progress";
+    auto deferred = Napi::Promise::Deferred::New(env);
+    deferred.Resolve(EncodeSelectedContentMac(env, busy, diagnostics));
+    return deferred.Promise();
   }
 
-  // 恢复原剪贴板内容
-  if (!originalText.empty()) {
-    // 转义单引号
-    std::string escapedText = originalText;
-    size_t pos = 0;
-    while ((pos = escapedText.find("'", pos)) != std::string::npos) {
-      escapedText.replace(pos, 1, "'\\''");
-      pos += 4;
-    }
-    std::string cmd = "printf '%s' '" + escapedText + "' | pbcopy";
-    system(cmd.c_str());
-  } else if (!originalFiles.empty()) {
-    // 恢复文件列表比较复杂，这里简化处理
-    // 实际应用中可能需要更完善的实现
+  // 只有成功加入工作队列的任务才持有剪贴板采集权。
+  auto *worker = new SelectedContentWorker(env, diagnostics, tsfn != nullptr && !g_isPaused);
+  auto promise = worker->Promise();
+  worker->Queue();
+  if (env.IsExceptionPending()) {
+    g_selectionCaptureInProgress = false;
+    delete worker;
+    return env.Undefined();
   }
+  return promise;
+}
 
-  // 恢复监控状态
-  if (wasMonitoring) {
-    usleep(50000); // 50ms 延迟
-    g_isPaused = false;
-  }
-
-  return result;
+/**
+ * 读取当前 macOS 会话的修饰键状态。
+ * @param info Node-API 调用上下文。
+ * @returns Command、Control、Option 或 Shift 有任意键按下时为 true。
+ */
+Napi::Value AreModifierKeysPressed(const Napi::CallbackInfo &info) {
+  const auto flags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+  constexpr auto modifiers = kCGEventFlagMaskCommand | kCGEventFlagMaskControl |
+                             kCGEventFlagMaskAlternate | kCGEventFlagMaskShift;
+  return Napi::Boolean::New(info.Env(), (flags & modifiers) != 0);
 }
 
 // 获取当前激活窗口
@@ -1671,6 +1544,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("getAllExplorerWindows", Napi::Function::New(env, GetAllExplorerWindows));
   exports.Set("setAddressBar", Napi::Function::New(env, SetAddressBar));
   exports.Set("getSelectedContent", Napi::Function::New(env, GetSelectedContent));
+  exports.Set("getSelectedContentAsync", Napi::Function::New(env, GetSelectedContentAsync));
+  exports.Set("areModifierKeysPressed", Napi::Function::New(env, AreModifierKeysPressed));
   exports.Set("primeScreenshotFrame", Napi::Function::New(env, PrimeScreenshotFrame));
   exports.Set("startRegionCaptureWithPrimedFrame",
               Napi::Function::New(env, StartRegionCaptureWithPrimedFrame));

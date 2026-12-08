@@ -12,7 +12,7 @@
         [
           "OS=='mac'",
           {
-            "sources": ["src/binding_mac.cpp"],
+            "sources": ["src/binding_mac.cpp", "src/clipboard_mac.mm"],
             "xcode_settings": {
               "GCC_ENABLE_CPP_EXCEPTIONS": "YES",
               "CLANG_CXX_LIBRARY": "libc++",
@@ -21,7 +21,7 @@
               "OTHER_CPLUSPLUSFLAGS": ["-arch x86_64", "-arch arm64"],
               "OTHER_LDFLAGS": ["-arch x86_64", "-arch arm64"]
             },
-            "libraries": ["-framework Cocoa"]
+            "libraries": ["-framework Cocoa", "-framework CoreGraphics"]
           }
         ],
         [
