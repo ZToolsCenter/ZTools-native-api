@@ -3,6 +3,8 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <napi.h>
+#include <objc/runtime.h>
+#include <pthread.h>
 #include <string>
 #include <vector>
 #include <atomic>
@@ -1504,6 +1506,42 @@ Napi::Value AbortLongCapture(const Napi::CallbackInfo &info) {
   return env.Undefined();
 }
 
+/**
+ * 让 Electron 主进程内的窗口使用 AppKit 的外轮廓遮罩。
+ * @param info Node-API 调用上下文。
+ * @returns AppKit 实现已生效时返回 true，运行时不兼容时返回 false。
+ */
+static Napi::Value UseAppKitWindowCornerMask(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+
+  // 窗口类的实现需要在 AppKit 主线程上、创建窗口前修改。
+  if (!pthread_main_np()) {
+    return Napi::Boolean::New(env, false);
+  }
+  Class windowClass = objc_lookUpClass("ElectronNSWindow");
+  if (!windowClass) {
+    return Napi::Boolean::New(env, false);
+  }
+
+  // 只替换 Electron 自己的覆盖，避免修改继承的 AppKit 方法。
+  SEL selector = sel_registerName("_cornerMask");
+  Method electronMask = class_getInstanceMethod(windowClass, selector);
+  Method appKitMask =
+      class_getInstanceMethod(class_getSuperclass(windowClass), selector);
+  if (!electronMask || !appKitMask || electronMask == appKitMask ||
+      std::strcmp(method_getTypeEncoding(electronMask),
+                  method_getTypeEncoding(appKitMask)) != 0) {
+    return Napi::Boolean::New(env, false);
+  }
+
+  // 直接使用父类实现，让 AppKit 识别自己的遮罩实现。
+  IMP appKitImplementation = method_getImplementation(appKitMask);
+  if (method_getImplementation(electronMask) != appKitImplementation) {
+    method_setImplementation(electronMask, appKitImplementation);
+  }
+  return Napi::Boolean::New(env, true);
+}
+
 // 模块初始化
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
   // 应用 ZTOOLS_LOG_LEVEL 环境变量（须在其他日志写入前调用）
@@ -1521,6 +1559,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("stopWindowMonitor", Napi::Function::New(env, StopWindowMonitor));
   exports.Set("getActiveWindow", Napi::Function::New(env, GetActiveWindow));
   exports.Set("activateWindow", Napi::Function::New(env, ActivateWindow));
+  exports.Set("useAppKitWindowCornerMask",
+              Napi::Function::New(env, UseAppKitWindowCornerMask));
   exports.Set("simulatePaste", Napi::Function::New(env, SimulatePaste));
   exports.Set("simulateKeyboardTap",
               Napi::Function::New(env, SimulateKeyboardTap));

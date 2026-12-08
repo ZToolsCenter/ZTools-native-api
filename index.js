@@ -284,6 +284,18 @@ class WindowMonitor {
 // 窗口管理类
 class WindowManager {
   /**
+   * 在 Electron 主进程首次创建窗口前启用 AppKit 原生窗口圆角。
+   * @returns {boolean} AppKit 遮罩已在当前进程启用时返回 true。
+   */
+  static useAppKitWindowCornerMask() {
+    // 该私有方法只在验证过的 Electron 版本上启用。
+    if (platform !== 'darwin' || process.versions.electron !== '34.5.8') {
+      return false;
+    }
+    return addon.useAppKitWindowCornerMask?.() ?? false;
+  }
+
+  /**
    * 获取当前激活的窗口信息
    * @returns {{appName: string, bundleId?: string, title?: string, app?: string, x?: number, y?: number, width?: number, height?: number, appPath?: string, pid?: number, processId?: number, isFullscreen?: boolean}|null} 窗口信息对象
    * - macOS: { appName, bundleId, title, app, x, y, width, height, appPath, pid, isFullscreen }
