@@ -166,7 +166,7 @@ double GetDpiScaleFactor();
 BOOL CALLBACK MonitorEnumProc(HMONITOR hMonitor, HDC hdcMonitor, LPRECT lprcMonitor, LPARAM dwData);
 bool CreateBackBuffer(HDC& outDC, HBITMAP& outBmp, int w, int h);
 bool PrimeScreenshotFrameNow();
-bool AcquireScreenshotBase(HDC& outMemDC, HBITMAP& outBitmap, int& vx, int& vy, int& vw, int& vh, double& dpiScale);
+bool AcquireScreenshotBase(HDC& outMemDC, HBITMAP& outBitmap, int& vx, int& vy, int& vw, int& vh, double& dpiScale, bool usePrimedFrame);
 COLORREF GetPixelColorFromBitmap(HDC memDC, int x, int y, int vx, int vy, double dpiScale);
 void ColorrefToStrings(COLORREF color, char* hexBuf, char* rgbBuf);
 std::vector<SCWindowInfo> EnumWindowsForCapture();
@@ -290,4 +290,3 @@ LRESULT OnChar(HWND hwnd, WPARAM wParam, CaptureContext* ctx);
 LRESULT OnSetCursor(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, CaptureContext* ctx);
 
 LRESULT CALLBACK ScreenshotOverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-void ScreenshotCaptureThread();

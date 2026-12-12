@@ -277,9 +277,12 @@ static void ReleaseScreenshotTsfn() {
     }
 }
 
-// 截图线程（预截屏 + 双缓冲架构）
-
-void ScreenshotCaptureThread() {
+/**
+ * 获取桌面底图并运行截图选区及编辑会话。
+ * @param usePrimedFrame 是否允许复用预抓取帧。
+ * @returns 无返回值。
+ */
+static void ScreenshotCaptureThread(bool usePrimedFrame) {
     // 设置 DPI 感知
     typedef DPI_AWARENESS_CONTEXT (WINAPI *SetThreadDpiAwarenessContextProc)(DPI_AWARENESS_CONTEXT);
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -293,11 +296,11 @@ void ScreenshotCaptureThread() {
     double uiScale = GetDpiScaleFactor();
     double dpiScale = uiScale;
 
-    // 预截屏整个虚拟屏幕
+    // 按本次请求的缓存策略抓取整个虚拟屏幕。
     HDC memDC = NULL;
     HBITMAP screenBitmap = NULL;
-    int vx, vy, vw, vh;
-    if (!AcquireScreenshotBase(memDC, screenBitmap, vx, vy, vw, vh, dpiScale)) {
+    int vx = 0, vy = 0, vw = 0, vh = 0;
+    if (!AcquireScreenshotBase(memDC, screenBitmap, vx, vy, vw, vh, dpiScale, usePrimedFrame)) {
         ZLOG_ERROR("screenshot", "AcquireScreenshotBase failed (virtual screen %dx%d)", vw, vh);
         FailFast();
         ReleaseScreenshotTsfn();
@@ -586,6 +589,12 @@ Napi::Value PrimeScreenshotFrame(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(env, success);
 }
 
+/**
+ * 解析截图选项并启动一个原生截图会话。
+ * @param info 包含截图选项和结果回调。
+ * @returns JavaScript undefined。
+ * @throws 已有会话或无法创建结果回调时抛出 JavaScript 异常。
+ */
 Napi::Value StartRegionCaptureWithPrimedFrame(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
@@ -597,15 +606,15 @@ Napi::Value StartRegionCaptureWithPrimedFrame(const Napi::CallbackInfo& info) {
 
     // 解析可选参数（顺序无关，便于后续扩展）：
     //   - 回调函数：截图完成后回调
-    //   - 选项对象：目前支持 { autoConfirm: boolean, longCapture: {...} }
-    //              默认 autoConfirm=true，选区确定后直接出图，跳过编辑态；
-    //              传 false 才进入编辑态（工具栏/标注）
+    //   - 选项对象：支持 autoConfirm、usePrimedFrame、longCapture。
+    //              默认框选后直接出图，并允许复用预截图。
     //              longCapture 为编辑态工具栏「长截图」按钮的手动滚动捕获参数：
     //              { interval?: number }
     // 每次会话显式解析长截图参数到默认值后再按 JS 覆盖，不再依赖跨会话残留的粘滞全局
     // （旧实现用文件级全局 g_lcInterval 承载，第二次 start 不传 longCapture
     //  时会沿用上一次的值，属跨会话状态泄漏）。
     bool autoConfirm = true;
+    bool usePrimedFrame = true;
     int lcInterval = 250;    // 默认滚轮防抖间隔 ms
     for (int i = 0; i < (int)info.Length(); i++) {
         if (info[i].IsFunction()) {
@@ -632,6 +641,10 @@ Napi::Value StartRegionCaptureWithPrimedFrame(const Napi::CallbackInfo& info) {
                     autoConfirm = v.As<Napi::Boolean>().Value();
                 }
             }
+            if (opts.Has("usePrimedFrame")) {
+                const auto value = opts.Get("usePrimedFrame");
+                if (value.IsBoolean()) usePrimedFrame = value.As<Napi::Boolean>().Value();
+            }
             if (opts.Has("longCapture")) {
                 Napi::Value v = opts.Get("longCapture");
                 if (v.IsObject()) {
@@ -655,7 +668,7 @@ Napi::Value StartRegionCaptureWithPrimedFrame(const Napi::CallbackInfo& info) {
     ZLOG_INFO("screenshot", "capture session requested (autoConfirm=%d, longCaptureInterval=%dms)",
               autoConfirm ? 1 : 0, lcInterval);
 
-    g_screenshotThread = std::thread(ScreenshotCaptureThread);
+    g_screenshotThread = std::thread(ScreenshotCaptureThread, usePrimedFrame);
     g_screenshotThread.detach();
 
     return env.Undefined();

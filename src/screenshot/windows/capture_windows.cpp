@@ -214,9 +214,25 @@ static bool ConsumePrimedScreenshotFrame(HDC& outMemDC, HBITMAP& outBitmap,
     return true;
 }
 
+/**
+ * 获取截图会话的桌面底图。
+ * @param outMemDC 接收选中底图的设备上下文。
+ * @param outBitmap 接收底图位图。
+ * @param vx 接收虚拟桌面逻辑横坐标。
+ * @param vy 接收虚拟桌面逻辑纵坐标。
+ * @param vw 接收虚拟桌面逻辑宽度。
+ * @param vh 接收虚拟桌面逻辑高度。
+ * @param dpiScale 接收逻辑坐标到位图像素的缩放系数。
+ * @param usePrimedFrame 是否允许复用预抓取帧。
+ * @returns 成功取得底图时返回 true。
+ */
 bool AcquireScreenshotBase(HDC& outMemDC, HBITMAP& outBitmap,
-    int& vx, int& vy, int& vw, int& vh, double& dpiScale) {
-    if (ConsumePrimedScreenshotFrame(outMemDC, outBitmap, vx, vy, vw, vh, dpiScale)) {
+    int& vx, int& vy, int& vw, int& vh, double& dpiScale, bool usePrimedFrame) {
+    // 隐藏宿主后的截图需要重新取帧，并丢弃可能含有宿主的旧缓存。
+    if (!usePrimedFrame) {
+        std::lock_guard<std::mutex> lock(g_primedScreenshotFrameMutex);
+        ReleasePrimedScreenshotFrameLocked();
+    } else if (ConsumePrimedScreenshotFrame(outMemDC, outBitmap, vx, vy, vw, vh, dpiScale)) {
         return true;
     }
     return CaptureVirtualScreen(outMemDC, outBitmap, vx, vy, vw, vh, dpiScale);
