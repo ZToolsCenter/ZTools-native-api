@@ -203,7 +203,7 @@ private final class PrimedFrameStore {
         return cached
     }
 
-    /// 丢弃缓存帧（预留给会话异常清理路径；普通路径由 consume 转移所有权）。
+    /// 宿主隐藏或要求重新取帧时清除旧图，避免下一次截图误用。
     func discard() {
         lock.lock()
         frame = nil
@@ -261,6 +261,7 @@ func resetLongCaptureAbort() {
 struct ScreenshotSessionOptions {
     /// 选区确定后直接出图，跳过编辑态（覆盖层生效：松手/单击吸附 → 直接确认输出）
     var autoConfirm = true
+    var usePrimedFrame = true
     /// 长截图滚轮停稳防抖间隔（50~2000ms，默认 250；长截图生效）
     var longCaptureIntervalMs = 250
 
@@ -276,6 +277,9 @@ struct ScreenshotSessionOptions {
         if let autoConfirm = object["autoConfirm"] as? Bool {
             options.autoConfirm = autoConfirm
         }
+        if let usePrimedFrame = object["usePrimedFrame"] as? Bool {
+            options.usePrimedFrame = usePrimedFrame
+        }
         if let longCapture = object["longCapture"] as? [String: Any] {
             if let interval = longCapture["interval"] as? Int, (50...2000).contains(interval) {
                 options.longCaptureIntervalMs = interval
@@ -287,7 +291,7 @@ struct ScreenshotSessionOptions {
 
 // MARK: - 会话入口（覆盖层与选区）
 
-/// 启动覆盖层选区会话的非阻塞入口：权限预检 → NSApplication 初始化 → 底图获取（预抓帧优先）
+/// 启动覆盖层选区会话的非阻塞入口：权限预检 → NSApplication 初始化 → 按缓存策略获取底图
 /// → 窗口吸附枚举 → 创建多屏覆盖层会话（ScreenshotOverlayMac.swift：start 后自持有，
 /// 由宿主主事件循环驱动）→ 立即返回。任一前置失败都恰好回调一次 {success:false, error:...}
 /// （FailFast 语义）并复位重入标志；会话正常结束（确认/取消）由覆盖层会话负责回调并复位。
@@ -317,6 +321,11 @@ func startOverlayCaptureSession(options: ScreenshotSessionOptions, callback: Scr
         return
     }
 
+    // 要求新帧时先清除旧图，避免权限检查失败后由下一次截图误用。
+    if !options.usePrimedFrame {
+        primedFrameStore.discard()
+    }
+
     // 1) 屏幕录制权限：预检未过先请求（弹系统授权框），仍失败按契约回调。
     //    注意 CGWindowListCreateImage 在未授权时并不报错，而是返回缺窗口内容的"伪底图"，
     //    因此必须在抓帧前硬性预检，绝不把无窗口内容的图当成功输出。
@@ -333,9 +342,9 @@ func startOverlayCaptureSession(options: ScreenshotSessionOptions, callback: Scr
     let app = NSApplication.shared
     app.finishLaunching()
 
-    // 3) 底图获取：优先消费 prime() 预抓帧（未过期），过期/未命中时现场重抓
-    //    （对齐 Windows AcquireScreenshotBase：预抓帧命中即用，否则 CaptureVirtualScreen 兜底）
-    guard let baseFrame = primedFrameStore.consume() ?? screenshotBackend.captureVirtualScreenBase() else {
+    // 3) 仅在允许复用且预抓帧未过期时使用缓存，其余情况直接抓取桌面。
+    let cached = options.usePrimedFrame ? primedFrameStore.consume() : nil
+    guard let baseFrame = cached ?? screenshotBackend.captureVirtualScreenBase() else {
         finishEarly(failurePayload("failed to capture screen"))
         return
     }
@@ -378,7 +387,7 @@ public func primeScreenshotFrame() -> Int32 {
 /// 进程的主事件循环驱动（AppKit 事件回调 + 16ms 定时器），结果经回调异步送达——
 /// N-API 调用栈不再长期占用 JS 主线程，Node/libuv/V8 始终由宿主自身事件循环驱动。
 /// - Parameters:
-///   - optionsJson: C++ 层解析并钳制后的 options JSON（autoConfirm / longCapture 参数）
+///   - optionsJson: C++ 层解析并钳制后的截图选项（autoConfirm / usePrimedFrame / longCapture）
 ///   - callback: 结果回调；会话出口恰好回调一次（成功/失败均必达——FailFast 语义）
 /// - Returns: 1 = 会话已受理（结果异步回调）；0 = 拒绝（重入/参数非法，不会回调）
 @_cdecl("startRegionCaptureWithPrimedFrame")

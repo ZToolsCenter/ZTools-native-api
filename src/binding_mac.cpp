@@ -1399,8 +1399,7 @@ Napi::Value PrimeScreenshotFrame(const Napi::CallbackInfo &info) {
 
 // 启动区域截图（macOS 最小闭环：权限预检 → 整屏底图 → PNG → 剪贴板 → 回调）。
 // 参数解析对齐 Windows session_windows.cpp：回调函数 + 可选选项对象
-// { autoConfirm: boolean（默认 true）, longCapture: { interval: 50~2000 默认 250 } }，
-// 越界值忽略保持默认；长截图功能已落地，参数先行按契约钳制并透传给 Swift。
+// autoConfirm / usePrimedFrame 默认 true，longCapture.interval 范围 50~2000ms。
 Napi::Value StartRegionCaptureWithPrimedFrame(const Napi::CallbackInfo &info) {
   Napi::Env env = info.Env();
 
@@ -1417,6 +1416,7 @@ Napi::Value StartRegionCaptureWithPrimedFrame(const Napi::CallbackInfo &info) {
   }
 
   bool autoConfirm = true;
+  bool usePrimedFrame = true;
   int lcInterval = 250;
   bool hasCallback = false;
   Napi::Function callback;
@@ -1431,6 +1431,10 @@ Napi::Value StartRegionCaptureWithPrimedFrame(const Napi::CallbackInfo &info) {
         if (v.IsBoolean()) {
           autoConfirm = v.As<Napi::Boolean>().Value();
         }
+      }
+      const auto primed = opts.Get("usePrimedFrame");
+      if (primed.IsBoolean()) {
+        usePrimedFrame = primed.As<Napi::Boolean>().Value();
       }
       if (opts.Has("longCapture")) {
         Napi::Value v = opts.Get("longCapture");
@@ -1471,6 +1475,7 @@ Napi::Value StartRegionCaptureWithPrimedFrame(const Napi::CallbackInfo &info) {
   // 组装 options JSON 传给 Swift（钳制已在上方完成，Swift 侧二次校验兜底）
   std::string optionsJson = std::string("{\"autoConfirm\":") +
                             (autoConfirm ? "true" : "false") +
+                            ",\"usePrimedFrame\":" + (usePrimedFrame ? "true" : "false") +
                             ",\"longCapture\":{\"interval\":" +
                             std::to_string(lcInterval) +
                             "}}";
