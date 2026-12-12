@@ -107,7 +107,7 @@ static napi_threadsafe_function g_colorPickerTsfn = nullptr;
 static std::thread g_colorPickerThread;
 static HDC g_colorPickerMemDC = NULL;
 static HBITMAP g_colorPickerBitmap = NULL;
-static std::string g_colorPickerResult;
+static POINT g_colorPickerDesktopOrigin{};
 static HHOOK g_colorPickerMouseHook = NULL;
 static HHOOK g_colorPickerKeyboardHook = NULL;
 static std::atomic<bool> g_colorPickerCallbackCalled(false);
@@ -4482,35 +4482,71 @@ void CallColorPickerJs(napi_env env, napi_value js_callback, void* context, void
     }
 }
 
-// 获取屏幕上指定位置的像素颜色
-COLORREF GetPixelColorAt(HDC memDC, int x, int y) {
-    return GetPixel(memDC, x, y);
+/**
+ * 从冻结的虚拟桌面读取指定物理坐标的像素。
+ * @param point 虚拟桌面中的物理坐标。
+ * @returns 像素颜色，坐标超出位图时为 CLR_INVALID。
+ */
+static COLORREF ReadColorPickerPixel(POINT point) {
+    // 左侧或上方副屏的坐标为负，转换成以位图左上角为原点的坐标。
+    return GetPixel(g_colorPickerMemDC,
+        point.x - g_colorPickerDesktopOrigin.x, point.y - g_colorPickerDesktopOrigin.y);
 }
 
-// 捕获鼠标周围 9x9 像素的颜色
-void CapturePixelsAroundCursor(HDC memDC, int mouseX, int mouseY, COLORREF colors[9][9], COLORREF& centerColor) {
-    const int gridSize = 9;
-    const int halfGrid = gridSize / 2;
-
-    for (int row = 0; row < gridSize; row++) {
-        for (int col = 0; col < gridSize; col++) {
-            int px = mouseX - halfGrid + col;
-            int py = mouseY - halfGrid + row;
-            colors[row][col] = GetPixelColorAt(memDC, px, py);
-
-            if (row == halfGrid && col == halfGrid) {
-                centerColor = colors[row][col];
-            }
-        }
-    }
-}
-
-// 全局变量存储当前颜色（用于钩子访问）
+// 取色器预览，在线程内由定时器更新。
 static COLORREF g_currentPixelColors[9][9];
-static COLORREF g_currentCenterColor = RGB(0, 0, 0);
 static char g_currentHexColor[8] = "#000000";
 
-// 取色器鼠标钩子
+/**
+ * 用鼠标附近的物理像素更新放大预览。
+ * @param point 鼠标的虚拟桌面物理坐标。
+ * @returns 像素有效并更新预览时返回 true。
+ */
+static bool UpdateColorPickerPreview(POINT point) {
+    const COLORREF center = ReadColorPickerPixel(point);
+    if (center == CLR_INVALID) return false;
+
+    // 光标靠近桌面外边缘时，用中心颜色填充无法读取的预览格。
+    for (int row = 0; row < 9; row++) {
+        for (int col = 0; col < 9; col++) {
+            const COLORREF color = ReadColorPickerPixel({point.x - 4 + col, point.y - 4 + row});
+            g_currentPixelColors[row][col] = color == CLR_INVALID ? center : color;
+        }
+    }
+    sprintf_s(g_currentHexColor, "#%02X%02X%02X", GetRValue(center), GetGValue(center), GetBValue(center));
+    return true;
+}
+
+/**
+ * 在光标所在显示器内定位取色预览窗口。
+ * @param point 鼠标的虚拟桌面物理坐标。
+ * @param width 预览窗口的物理宽度。
+ * @param height 预览窗口的物理高度。
+ * @returns 窗口左上角的虚拟桌面物理坐标。
+ */
+static POINT GetColorPickerPosition(POINT point, LONG width, LONG height) {
+    constexpr LONG offset = 20;
+    POINT position{point.x + offset, point.y + offset};
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &info)) return position;
+
+    // 副屏可能在主屏的任意一侧，使用当前显示器的边界翻转或限制窗口位置。
+    const RECT& monitor = info.rcMonitor;
+    if (position.x + width > monitor.right) position.x = point.x - offset - width;
+    if (position.y + height > monitor.bottom) position.y = point.y - offset - height;
+    position.x = (std::max)(monitor.left, (std::min)(position.x, monitor.right - width));
+    position.y = (std::max)(monitor.top, (std::min)(position.y, monitor.bottom - height));
+    return position;
+}
+
+/**
+ * 确认点击位置的颜色并结束取色。
+ * @param nCode 系统提供的钩子状态。
+ * @param wParam 鼠标消息编号。
+ * @param lParam 包含点击物理坐标的鼠标事件。
+ * @returns 处理取色点击时为 1，否则为后续钩子的结果。
+ */
 LRESULT CALLBACK ColorPickerMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode >= 0 && g_isColorPickerActive && !g_colorPickerCallbackCalled) {
         if (wParam == WM_LBUTTONDOWN) {
@@ -4519,9 +4555,14 @@ LRESULT CALLBACK ColorPickerMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 // 使用 CAS 确保只调用一次
                 bool expected = false;
                 if (g_colorPickerCallbackCalled.compare_exchange_strong(expected, true)) {
-                    ColorPickerResult* result = new ColorPickerResult();
-                    result->success = true;
-                    result->hex = g_currentHexColor;
+                    // 点击可能先于下一次预览刷新，直接读取点击位置的像素。
+                    const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+                    const COLORREF color = ReadColorPickerPixel(mouse->pt);
+                    char hex[8]{};
+                    if (color != CLR_INVALID) {
+                        sprintf_s(hex, "#%02X%02X%02X", GetRValue(color), GetGValue(color), GetBValue(color));
+                    }
+                    auto* result = new ColorPickerResult{color != CLR_INVALID, hex};
                     napi_call_threadsafe_function(g_colorPickerTsfn, result, napi_tsfn_nonblocking);
 
                     g_isColorPickerActive = false;
@@ -4565,7 +4606,14 @@ LRESULT CALLBACK ColorPickerKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam
     return CallNextHookEx(g_colorPickerKeyboardHook, nCode, wParam, lParam);
 }
 
-// 取色器窗口过程
+/**
+ * 更新并绘制光标所在显示器的取色预览。
+ * @param hwnd 取色器窗口句柄。
+ * @param msg Windows 消息编号。
+ * @param wParam 消息的附加参数。
+ * @param lParam 消息的附加数据。
+ * @returns Windows 消息处理结果。
+ */
 LRESULT CALLBACK ColorPickerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
@@ -4576,45 +4624,17 @@ LRESULT CALLBACK ColorPickerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
         case WM_TIMER: {
             if (wParam == 1 && g_isColorPickerActive) {
-                // 获取鼠标位置
-                POINT pt;
-                GetCursorPos(&pt);
-
-                // 捕获像素
-                CapturePixelsAroundCursor(g_colorPickerMemDC, pt.x, pt.y, g_currentPixelColors, g_currentCenterColor);
-
-                // 转换为 HEX
-                sprintf_s(g_currentHexColor, "#%02X%02X%02X",
-                    GetRValue(g_currentCenterColor),
-                    GetGValue(g_currentCenterColor),
-                    GetBValue(g_currentCenterColor));
-
-                // 更新窗口位置（跟随鼠标）
-                const int offsetX = 20;
-                const int offsetY = 20;
-                const int windowWidth = 144;  // 9 * 16
-                const int windowHeight = 172; // 144 + 28
-
-                int newX = pt.x + offsetX;
-                int newY = pt.y + offsetY;
-
-                // 屏幕边界检测
-                int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-                int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-
-                if (newX + windowWidth > screenWidth) {
-                    newX = pt.x - offsetX - windowWidth;
+                // 读取新位置的像素后再移动预览，避免显示上一位置的颜色。
+                POINT point{};
+                if (GetCursorPos(&point) && UpdateColorPickerPreview(point)) {
+                    RECT bounds{};
+                    GetWindowRect(hwnd, &bounds);
+                    const POINT position = GetColorPickerPosition(
+                        point, bounds.right - bounds.left, bounds.bottom - bounds.top);
+                    SetWindowPos(hwnd, HWND_TOPMOST, position.x, position.y, 0, 0,
+                        SWP_NOSIZE | SWP_NOACTIVATE);
+                    InvalidateRect(hwnd, NULL, FALSE);
                 }
-                if (newY + windowHeight > screenHeight) {
-                    newY = pt.y - offsetY - windowHeight;
-                }
-                if (newX < 0) newX = 0;
-                if (newY < 0) newY = 0;
-
-                SetWindowPos(hwnd, HWND_TOPMOST, newX, newY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-
-                // 重绘窗口
-                InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
         }
@@ -4732,18 +4752,92 @@ LRESULT CALLBACK ColorPickerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
-// 取色器线程函数
-void ColorPickerThreadFunc() {
-    // 捕获整个屏幕到内存 DC
+/**
+ * 将当前显示器的物理范围合并入虚拟桌面边界。
+ * @param monitor 当前显示器句柄。
+ * @param dc 监视器设备上下文，枚举整个桌面时为空。
+ * @param bounds 当前显示器在虚拟桌面中的物理边界。
+ * @param data 指向累计桌面边界的指针。
+ * @returns 返回 TRUE 继续枚举显示器。
+ */
+static BOOL CALLBACK AccumulateColorPickerMonitorBounds(HMONITOR, HDC, LPRECT bounds, LPARAM data) {
+    auto& desktop = *reinterpret_cast<RECT*>(data);
+    RECT combined{};
+    UnionRect(&combined, &desktop, bounds);
+    desktop = combined;
+    return TRUE;
+}
+
+/**
+ * 在显示取色器之前抓取整个虚拟桌面，统一使用物理坐标。
+ * @returns 成功抓取桌面位图时返回 true。
+ */
+static bool CaptureColorPickerDesktop() {
+    // 在每显示器 DPI 感知线程中枚举物理边界，保留负坐标并避免跨屏套用同一缩放比例。
+    RECT bounds{};
+    if (!EnumDisplayMonitors(NULL, NULL, AccumulateColorPickerMonitorBounds,
+        reinterpret_cast<LPARAM>(&bounds))) return false;
+    g_colorPickerDesktopOrigin = {bounds.left, bounds.top};
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    if (width <= 0 || height <= 0) return false;
     HDC screenDC = GetDC(NULL);
-    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    int screenHeight = GetSystemMetrics(SM_CYSCREEN);
+    if (!screenDC) return false;
 
     g_colorPickerMemDC = CreateCompatibleDC(screenDC);
-    g_colorPickerBitmap = CreateCompatibleBitmap(screenDC, screenWidth, screenHeight);
-    SelectObject(g_colorPickerMemDC, g_colorPickerBitmap);
-    BitBlt(g_colorPickerMemDC, 0, 0, screenWidth, screenHeight, screenDC, 0, 0, SRCCOPY);
+    g_colorPickerBitmap = CreateCompatibleBitmap(screenDC, width, height);
+    const bool captured = g_colorPickerMemDC && g_colorPickerBitmap &&
+        SelectObject(g_colorPickerMemDC, g_colorPickerBitmap) &&
+        BitBlt(g_colorPickerMemDC, 0, 0, width, height, screenDC,
+            g_colorPickerDesktopOrigin.x, g_colorPickerDesktopOrigin.y, SRCCOPY | CAPTUREBLT);
     ReleaseDC(NULL, screenDC);
+    return captured;
+}
+
+/**
+ * 释放取色会话的窗口、钩子、桌面位图和回调，启动失败时也通知调用方。
+ * @param windowClass 已注册的窗口类原子，未注册时为 0。
+ * @returns 无返回值。
+ */
+static void FinishColorPicker(ATOM windowClass) {
+    // 先移除钩子和窗口，再释放定时器与取色用的桌面资源。
+    if (g_colorPickerMouseHook) UnhookWindowsHookEx(g_colorPickerMouseHook);
+    if (g_colorPickerKeyboardHook) UnhookWindowsHookEx(g_colorPickerKeyboardHook);
+    g_colorPickerMouseHook = NULL;
+    g_colorPickerKeyboardHook = NULL;
+    if (g_colorPickerWindow) DestroyWindow(g_colorPickerWindow);
+    g_colorPickerWindow = NULL;
+    if (windowClass) UnregisterClassW(L"ZToolsColorPicker", GetModuleHandle(NULL));
+    if (g_colorPickerMemDC) DeleteDC(g_colorPickerMemDC);
+    if (g_colorPickerBitmap) DeleteObject(g_colorPickerBitmap);
+    g_colorPickerMemDC = NULL;
+    g_colorPickerBitmap = NULL;
+
+    // 初始化失败、主动停止或窗口被关闭时也要结束插件的异步请求。
+    if (g_colorPickerTsfn) {
+        if (!g_colorPickerCallbackCalled.exchange(true)) {
+            auto* result = new ColorPickerResult{false, {}};
+            if (napi_call_threadsafe_function(g_colorPickerTsfn, result, napi_tsfn_nonblocking) != napi_ok) {
+                delete result;
+            }
+        }
+        napi_release_threadsafe_function(g_colorPickerTsfn, napi_tsfn_release);
+        g_colorPickerTsfn = nullptr;
+    }
+    g_isColorPickerActive = false;
+}
+
+/**
+ * 初始化并运行原生取色器的消息循环。
+ * @returns 无返回值。
+ */
+void ColorPickerThreadFunc() {
+    // 屏幕快照、鼠标和预览窗口必须在同一套每显示器 DPI 坐标下工作。
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (!CaptureColorPickerDesktop()) {
+        FinishColorPicker(0);
+        return;
+    }
 
     // 注册窗口类
     WNDCLASSEXW wc = {0};
@@ -4753,38 +4847,32 @@ void ColorPickerThreadFunc() {
     wc.hCursor = LoadCursor(NULL, IDC_CROSS);
     wc.lpszClassName = L"ZToolsColorPicker";
 
-    if (!RegisterClassExW(&wc)) {
-        DeleteDC(g_colorPickerMemDC);
-        DeleteObject(g_colorPickerBitmap);
-        g_colorPickerMemDC = NULL;
-        g_colorPickerBitmap = NULL;
-        g_isColorPickerActive = false;
+    const ATOM windowClass = RegisterClassExW(&wc);
+    if (!windowClass) {
+        FinishColorPicker(0);
         return;
     }
 
-    // 创建窗口
+    // 在光标所在显示器上创建窗口，并在首帧绘制前填充有效颜色。
     const int windowWidth = 144;  // 9 * 16
     const int windowHeight = 172; // 144 + 28
-
-    POINT pt;
-    GetCursorPos(&pt);
-
+    POINT point{};
+    if (!GetCursorPos(&point) || !UpdateColorPickerPreview(point)) {
+        FinishColorPicker(windowClass);
+        return;
+    }
+    const POINT position = GetColorPickerPosition(point, windowWidth, windowHeight);
     g_colorPickerWindow = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         L"ZToolsColorPicker",
         L"Color Picker",
         WS_POPUP,
-        pt.x + 20, pt.y + 20, windowWidth, windowHeight,
+        position.x, position.y, windowWidth, windowHeight,
         NULL, NULL, GetModuleHandle(NULL), NULL
     );
 
     if (g_colorPickerWindow == NULL) {
-        UnregisterClassW(L"ZToolsColorPicker", GetModuleHandle(NULL));
-        DeleteDC(g_colorPickerMemDC);
-        DeleteObject(g_colorPickerBitmap);
-        g_colorPickerMemDC = NULL;
-        g_colorPickerBitmap = NULL;
-        g_isColorPickerActive = false;
+        FinishColorPicker(windowClass);
         return;
     }
 
@@ -4799,62 +4887,15 @@ void ColorPickerThreadFunc() {
     g_colorPickerMouseHook = SetWindowsHookExW(WH_MOUSE_LL, ColorPickerMouseProc, GetModuleHandle(NULL), 0);
     g_colorPickerKeyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, ColorPickerKeyboardProc, GetModuleHandle(NULL), 0);
 
-    if (g_colorPickerMouseHook == NULL || g_colorPickerKeyboardHook == NULL) {
-        // 钩子安装失败，清理并退出
-        if (g_colorPickerMouseHook) {
-            UnhookWindowsHookEx(g_colorPickerMouseHook);
-            g_colorPickerMouseHook = NULL;
+    // 只有输入钩子都就绪才接收用户操作，随后统一释放会话资源。
+    if (g_colorPickerMouseHook && g_colorPickerKeyboardHook) {
+        MSG msg;
+        while (g_isColorPickerActive && GetMessageW(&msg, NULL, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-        if (g_colorPickerKeyboardHook) {
-            UnhookWindowsHookEx(g_colorPickerKeyboardHook);
-            g_colorPickerKeyboardHook = NULL;
-        }
-        DestroyWindow(g_colorPickerWindow);
-        UnregisterClassW(L"ZToolsColorPicker", GetModuleHandle(NULL));
-        DeleteDC(g_colorPickerMemDC);
-        DeleteObject(g_colorPickerBitmap);
-        g_colorPickerMemDC = NULL;
-        g_colorPickerBitmap = NULL;
-        g_colorPickerWindow = NULL;
-        g_isColorPickerActive = false;
-        return;
     }
-
-    // 消息循环
-    MSG msg;
-    while (g_isColorPickerActive && GetMessageW(&msg, NULL, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    // 卸载钩子
-    if (g_colorPickerMouseHook) {
-        UnhookWindowsHookEx(g_colorPickerMouseHook);
-        g_colorPickerMouseHook = NULL;
-    }
-    if (g_colorPickerKeyboardHook) {
-        UnhookWindowsHookEx(g_colorPickerKeyboardHook);
-        g_colorPickerKeyboardHook = NULL;
-    }
-
-    // 清理
-    if (g_colorPickerMemDC) {
-        DeleteDC(g_colorPickerMemDC);
-        g_colorPickerMemDC = NULL;
-    }
-    if (g_colorPickerBitmap) {
-        DeleteObject(g_colorPickerBitmap);
-        g_colorPickerBitmap = NULL;
-    }
-    UnregisterClassW(L"ZToolsColorPicker", GetModuleHandle(NULL));
-    g_colorPickerWindow = NULL;
-    g_isColorPickerActive = false;
-
-    // 释放 TSFN（在线程结束时释放）
-    if (g_colorPickerTsfn != nullptr) {
-        napi_release_threadsafe_function(g_colorPickerTsfn, napi_tsfn_release);
-        g_colorPickerTsfn = nullptr;
-    }
+    FinishColorPicker(windowClass);
 }
 
 // 启动取色器
@@ -7105,6 +7146,46 @@ Napi::Value SetNativeWindowRevealMask(const Napi::CallbackInfo& info) {
     if (IsWindowVisible(hwnd)) DwmFlush();
     return Napi::Boolean::New(env, SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED) != 0);
 }
+
+/**
+ * 同步隐藏截图宿主并等待合成器提交隐藏后的画面。
+ * @param info 包含本进程的 HWND Buffer 和 Electron 的同步隐藏回调。
+ * @returns 无动画隐藏且 DWM 同步成功时为 true。
+ * @throws 隐藏回调抛出的 JavaScript 异常。
+ */
+Napi::Value HideNativeWindowForScreenshot(const Napi::CallbackInfo& info) {
+    const auto env = info.Env();
+    if (info.Length() < 2 || !info[1].IsFunction()) return Napi::Boolean::New(env, false);
+    const HWND hwnd = ReadOwnWindowHandle(info[0]);
+    if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() ||
+        GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    // 只对这次隐藏关闭过渡。若 DWM 不支持读取属性，恢复本应用使用的系统默认值。
+    constexpr auto attribute = DWMWA_TRANSITIONS_FORCEDISABLED;
+    BOOL previous = FALSE;
+    if (FAILED(DwmGetWindowAttribute(hwnd, attribute, &previous, sizeof(previous)))) previous = FALSE;
+    const BOOL disabled = TRUE;
+    if (FAILED(DwmSetWindowAttribute(hwnd, attribute, &disabled, sizeof(disabled)))) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    // 由 Electron 执行隐藏，保留其窗口状态和 hide 事件。
+    const napi_status status = napi_call_function(env, env.Undefined(), info[1], 0, nullptr, nullptr);
+    const bool hidden = IsWindow(hwnd) && !IsWindowVisible(hwnd);
+    const bool ready = status == napi_ok && hidden && SUCCEEDED(DwmFlush());
+
+    // 即使回调抛错或同步失败，也恢复窗口的正常过渡。
+    if (IsWindow(hwnd) && FAILED(DwmSetWindowAttribute(hwnd, attribute, &previous, sizeof(previous)))) {
+        ZLOG_WARN("screenshot", "failed to restore window transitions");
+    }
+    if (status != napi_ok) {
+        if (!env.IsExceptionPending()) Napi::Error::New(env).ThrowAsJavaScriptException();
+        return {};
+    }
+    return Napi::Boolean::New(env, ready);
+}
 } // namespace
 
 /**
@@ -7132,6 +7213,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("setNativeWindowFrameChanged", Napi::Function::New(env, SetNativeWindowFrameChanged));
     exports.Set("setNativeWindowRoundedCorners", Napi::Function::New(env, SetNativeWindowRoundedCorners));
     exports.Set("setNativeWindowRevealMask", Napi::Function::New(env, SetNativeWindowRevealMask));
+    exports.Set("hideNativeWindowForScreenshot", Napi::Function::New(env, HideNativeWindowForScreenshot));
     exports.Set("simulatePaste", Napi::Function::New(env, SimulatePaste));
     exports.Set("simulateKeyboardTap", Napi::Function::New(env, SimulateKeyboardTap));
     exports.Set("simulateMouseMove", Napi::Function::New(env, SimulateMouseMove));
