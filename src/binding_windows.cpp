@@ -1,5 +1,13 @@
 #include <napi.h>
 #include <windows.h>
+#include <VersionHelpers.h>
+#include <lm.h>
+#include <cerrno>
+#include <optional>
+#include <string_view>
+#include <type_traits>
+#pragma comment(lib, "netapi32.lib")
+#pragma comment(lib, "advapi32.lib")
 #include <windowsx.h>  // For GET_X_LPARAM, GET_Y_LPARAM
 #include <psapi.h>
 #include <commctrl.h>      // For image list
@@ -4331,6 +4339,569 @@ Napi::Value GetFileIcon(const Napi::CallbackInfo& info) {
     return deferred.Promise();
 }
 
+// ==================== Windows 设置目录资源 ====================
+
+namespace {
+
+class SettingsComApartment {
+public:
+    /**
+     * 为当前工作线程初始化 Shell API 使用的 COM 单元。
+     * @returns 无返回值。
+     */
+    SettingsComApartment() : result_(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)) {}
+
+    /**
+     * 配对本对象成功执行的 COM 初始化。
+     * @returns 无返回值。
+     */
+    ~SettingsComApartment() {
+        if (SUCCEEDED(result_)) CoUninitialize();
+    }
+
+    /**
+     * 检查当前线程是否拥有可用的 COM 单元。
+     * @returns 当前线程可调用 COM 时为 true。
+     */
+    bool IsReady() const { return SUCCEEDED(result_) || result_ == RPC_E_CHANGED_MODE; }
+
+private:
+    HRESULT result_;
+};
+
+/**
+ * 去除 Windows 设置索引字段首尾的空白字符。
+ * @param text 待处理的字段。
+ * @returns 去除首尾空白的视图。
+ */
+std::wstring_view TrimSettingField(std::wstring_view text) {
+    while (!text.empty() && iswspace(text.front())) text.remove_prefix(1);
+    while (!text.empty() && iswspace(text.back())) text.remove_suffix(1);
+    return text;
+}
+
+/**
+ * 检查设置索引字段是否以指定前缀开头，忽略大小写。
+ * @param text 待检查的字段。
+ * @param prefix 前缀。
+ * @returns 匹配时为 true。
+ */
+bool HasSettingPrefix(std::wstring_view text, std::wstring_view prefix) {
+    if (text.size() < prefix.size()) return false;
+    const int length = static_cast<int>(prefix.size());
+    return CompareStringOrdinal(text.data(), length, prefix.data(), length, TRUE) == CSTR_EQUAL;
+}
+
+/**
+ * 读取 JS 字符串的 UTF-16 内容用于 Windows API。
+ * @param value JS 字符串。
+ * @returns Windows 宽字符字符串。
+ */
+std::wstring ReadSettingString(const Napi::String& value) {
+    const auto text = value.Utf16Value();
+    return std::wstring(text.begin(), text.end());
+}
+
+/**
+ * 解析普通或打包的 Windows Shell 间接字符串。
+ * @param reference 设置索引中的原始引用。
+ * @returns 本地化字符串，解析失败时为空。
+ */
+std::wstring LoadWindowsSettingString(const std::wstring& reference) {
+    if (reference.empty() || reference.find(L'\0') != std::wstring::npos) return {};
+
+    // SHLoadIndirectString 同时支持模块、PRI 引用及已本地化的普通文本。
+    wchar_t buffer[4096] = {};
+    if (SUCCEEDED(SHLoadIndirectString(reference.c_str(), buffer, ARRAYSIZE(buffer), nullptr)) && buffer[0]) {
+        return buffer;
+    }
+
+    // 某些系统模块带有缓存版本后缀，原格式无法加载时再去掉后缀重试。
+    const auto suffix = reference.rfind(L'#');
+    if (suffix != std::wstring::npos && reference.front() == L'@' &&
+        HasSettingPrefix(std::wstring_view(reference).substr(suffix), L"#immutable") &&
+        SUCCEEDED(SHLoadIndirectString(reference.substr(0, suffix).c_str(), buffer, ARRAYSIZE(buffer), nullptr))) {
+        return buffer;
+    }
+    return {};
+}
+
+/**
+ * 展开图标源中的环境变量并将裸模块名定位到系统目录。
+ * @param source 去掉资源索引和引号的文件路径或模块名。
+ * @returns 本地已存在的绝对文件路径，无效时为空。
+ */
+std::wstring FindWindowsSettingIconFile(const std::wstring& source) {
+    if (source.empty()) return {};
+    const DWORD length = ExpandEnvironmentStringsW(source.c_str(), nullptr, 0);
+    if (!length) return {};
+    std::wstring path(length, L'\0');
+    const DWORD written = ExpandEnvironmentStringsW(source.c_str(), path.data(), length);
+    if (!written || written > length) return {};
+    path.resize(written - 1);
+
+    // 裸模块名只从 System32 解析，避免 PATH 和当前工作目录参与搜索。
+    if (path.find_first_of(L"\\/:") == std::wstring::npos) {
+        wchar_t systemDir[MAX_PATH];
+        const UINT size = GetSystemDirectoryW(systemDir, ARRAYSIZE(systemDir));
+        if (!size || size >= ARRAYSIZE(systemDir)) return {};
+        path = std::wstring(systemDir, size) + L'\\' + path;
+    }
+
+    // 先检查盘符，避免对 UNC、设备路径和网络驱动器执行文件查询。
+    if (path.size() < 4 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/') ||
+        path.find(L':', 2) != std::wstring::npos) return {};
+    const auto drive = GetDriveTypeW(path.substr(0, 3).c_str());
+    if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE && drive != DRIVE_RAMDISK && drive != DRIVE_CDROM) return {};
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    return path;
+}
+
+/**
+ * 将设置图标的 Shell 源转换为可解析的命名空间地址。
+ * @param source 设置索引或调用方提供的图标源。
+ * @returns Shell 命名空间地址，无效时为空。
+ */
+std::wstring GetWindowsSettingShellItem(std::wstring_view source) {
+    constexpr std::wstring_view appsFolder = L"shell:AppsFolder";
+    if (HasSettingPrefix(source, L"app:")) {
+        source.remove_prefix(4);
+        if (source.empty() || source.find_first_of(L"\\/:?#") != std::wstring_view::npos) return {};
+        return std::wstring(appsFolder) + L'\\' + std::wstring(source);
+    }
+    if (HasSettingPrefix(source, appsFolder)) {
+        const auto suffix = source.substr(appsFolder.size());
+        if (!suffix.empty() && (suffix.size() < 2 || suffix.front() != L'\\' ||
+            suffix.substr(1).find_first_of(L"\\/:?#") != std::wstring_view::npos)) return {};
+        return std::wstring(source);
+    }
+
+    if (HasSettingPrefix(source, L"shell:")) source.remove_prefix(6);
+    const auto item = source;
+    // 只接受 Shell GUID 段，避免把文件路径或 URL 交给 Shell 名称解析器。
+    for (;;) {
+        if (!HasSettingPrefix(source, L"::{") || source.size() < 40 || source[39] != L'}') return {};
+        GUID guid{};
+        if (FAILED(CLSIDFromString(std::wstring(source.substr(2, 38)).c_str(), &guid))) return {};
+        source.remove_prefix(40);
+        if (source.empty()) return std::wstring(item);
+        if (source.front() != L'\\') return {};
+        source.remove_prefix(1);
+    }
+}
+
+/**
+ * 提取设置目录引用的本地图标并编码为 PNG。
+ * @param source 文件、模块资源或 Shell 命名空间图标源。
+ * @returns PNG 字节，无法取得图标时为空。
+ */
+std::vector<unsigned char> ExtractWindowsSettingIcon(std::wstring_view source) {
+    source = TrimSettingField(source);
+    if (source.empty() || source.find(L'\0') != std::wstring_view::npos) return {};
+
+    // 对虚拟 Shell 项使用 PIDL，以保留应用或控制面板项的原始图标。
+    const auto shellItem = GetWindowsSettingShellItem(source);
+    if (!shellItem.empty()) {
+        PIDLIST_ABSOLUTE item = nullptr;
+        if (FAILED(SHParseDisplayName(shellItem.c_str(), nullptr, &item, 0, nullptr))) return {};
+        std::unique_ptr<void, decltype(&CoTaskMemFree)> ownedItem(static_cast<void*>(item), CoTaskMemFree);
+        SHFILEINFOW info{};
+        if (!SHGetFileInfoW(reinterpret_cast<LPCWSTR>(item), 0, &info, sizeof(info), SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON)) {
+            return {};
+        }
+        std::unique_ptr<std::remove_pointer_t<HICON>, decltype(&DestroyIcon)> icon(info.hIcon, DestroyIcon);
+        return icon ? HIconToPNG(icon.get()) : std::vector<unsigned char>{};
+    }
+
+    if (source.front() == L'@') source.remove_prefix(1);
+    int index = 0;
+    bool hasIndex = false;
+    const auto separator = source.rfind(L',');
+    if (separator != std::wstring_view::npos) {
+        const std::wstring number(TrimSettingField(source.substr(separator + 1)));
+        wchar_t* end = nullptr;
+        errno = 0;
+        const long parsed = std::wcstol(number.c_str(), &end, 10);
+        hasIndex = end != number.c_str() && *end == L'\0' && errno != ERANGE;
+        if (hasIndex) index = static_cast<int>(parsed);
+    }
+
+    // 优先按模块资源读取，保留负数资源 ID 和正数索引的区别。
+    auto file = TrimSettingField(hasIndex ? source.substr(0, separator) : source);
+    if (file.size() >= 2 && file.front() == L'"' && file.back() == L'"') {
+        file = file.substr(1, file.size() - 2);
+    }
+    auto path = FindWindowsSettingIconFile(std::wstring(file));
+    if (path.empty()) return {};
+    HICON extracted = nullptr;
+    const HRESULT result = SHDefExtractIconW(path.c_str(), index, 0, &extracted, nullptr, 32);
+    std::unique_ptr<std::remove_pointer_t<HICON>, decltype(&DestroyIcon)> icon(extracted, DestroyIcon);
+    if (result == S_OK && icon) return HIconToPNG(icon.get());
+
+    // 显式资源缺失时不返回文件类型图标。快捷方式可能引用网络位置，也不使用该回退。
+    const auto extension = path.rfind(L'.');
+    if (hasIndex || IsLnkFile(path) || (extension != std::wstring::npos && _wcsicmp(path.c_str() + extension, L".url") == 0)) {
+        return {};
+    }
+    return ExtractIconFromPath(std::move(path), 32);
+}
+
+/**
+ * 打开设置条件引用的本地注册表项。
+ * @param path 含根键名称的注册表路径。
+ * @returns 由调用者关闭的键句柄，失败时为空。
+ */
+HKEY OpenWindowsSettingKey(std::wstring_view path) {
+    const auto separator = path.find(L'\\');
+    if (separator == std::wstring_view::npos || separator + 1 == path.size()) return nullptr;
+    const auto root = path.substr(0, separator);
+    HKEY hive = nullptr;
+    if (root == L"HKEY_LOCAL_MACHINE") hive = HKEY_LOCAL_MACHINE;
+    else if (root == L"HKEY_CURRENT_USER") hive = HKEY_CURRENT_USER;
+    else if (root == L"HKEY_CLASSES_ROOT") hive = HKEY_CLASSES_ROOT;
+    if (!hive) return nullptr;
+
+    // 目录描述系统配置，使用本机 64 位注册表视图。
+    HKEY key = nullptr;
+    const std::wstring subKey(path.substr(separator + 1));
+    return RegOpenKeyExW(hive, subKey.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS
+        ? key : nullptr;
+}
+
+/**
+ * 判断当前账户是否属于本机管理员组，包括使用 UAC 受限令牌的管理员。
+ * @returns 当前账户为管理员时返回 true。
+ */
+bool WindowsSettingUserIsAdmin() {
+    HANDLE rawToken = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) {
+        std::unique_ptr<void, decltype(&CloseHandle)> token(rawToken, CloseHandle);
+        TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
+        DWORD length = 0;
+        if (GetTokenInformation(token.get(), TokenElevationType, &type, sizeof(type), &length) &&
+            (type == TokenElevationTypeLimited || type == TokenElevationTypeFull)) return true;
+    }
+
+    // 没有 UAC 拆分令牌时，直接检查内置管理员组成员身份。
+    alignas(DWORD) BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(sid);
+    BOOL member = FALSE;
+    return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) &&
+        CheckTokenMembership(nullptr, sid, &member) && member;
+}
+
+/**
+ * 获取设置索引识别的 Windows 家庭版或入门版 SKU。
+ * @param sku 索引中的 SKU 名称。
+ * @returns 当前产品版本匹配时返回 true，无效名称或系统查询失败时无值。
+ */
+std::optional<bool> WindowsSettingSkuMatches(std::wstring_view sku) {
+    if (sku != L"anyhome" && sku != L"starter") return std::nullopt;
+    DWORD product = 0;
+    if (!GetProductInfo(10, 0, 0, 0, &product)) return std::nullopt;
+    if (sku == L"starter") return product == PRODUCT_STARTER || product == PRODUCT_STARTER_N;
+    switch (product) {
+        case PRODUCT_CORE:
+        case PRODUCT_CORE_N:
+        case PRODUCT_CORE_COUNTRYSPECIFIC:
+        case PRODUCT_CORE_SINGLELANGUAGE:
+        case PRODUCT_HOME_BASIC:
+        case PRODUCT_HOME_BASIC_N:
+        case PRODUCT_HOME_PREMIUM:
+        case PRODUCT_HOME_PREMIUM_N:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
+ * 判断已知的注册表型设置目录条件。
+ * @param test 条件名称。
+ * @param keyPath 含根键名称的注册表路径。
+ * @param valueName 注册表值名称，缺失与默认值名称不同。
+ * @param expected RegvalEquals 使用的期望值。
+ * @returns 条件结果，缺少必要参数时无值。
+ */
+std::optional<bool> TestWindowsSettingRegistry(std::wstring_view test, std::wstring_view keyPath,
+    std::optional<std::wstring_view> valueName, std::optional<std::wstring_view> expected) {
+    if (keyPath.empty() || (test != L"RegkeyExists" && !valueName) || (test == L"RegvalEquals" && !expected)) {
+        return std::nullopt;
+    }
+    std::unique_ptr<std::remove_pointer_t<HKEY>, decltype(&RegCloseKey)> key(OpenWindowsSettingKey(keyPath), RegCloseKey);
+    if (!key || test == L"RegkeyExists") return static_cast<bool>(key);
+
+    // 存在性适用于所有注册表值类型，比较只接受目录使用的文本或整数。
+    const std::wstring name(*valueName);
+    if (test == L"RegvalExists") {
+        return RegQueryValueExW(key.get(), name.c_str(), nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    }
+    DWORD type = 0;
+    wchar_t data[1024] = {};
+    DWORD size = sizeof(data);
+    constexpr DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_DWORD | RRF_RT_REG_QWORD | RRF_NOEXPAND;
+    if (RegGetValueW(key.get(), nullptr, name.c_str(), flags, &type, data, &size) != ERROR_SUCCESS) return false;
+
+    std::wstring text;
+    if (type == REG_DWORD || type == REG_QWORD) {
+        ULONGLONG number = 0;
+        std::memcpy(&number, data, size);
+        text = std::to_wstring(number);
+    } else {
+        text = data;
+    }
+    return text.size() == expected->size() && (text.empty() || HasSettingPrefix(text, *expected));
+}
+
+/**
+ * 计算 Windows 设置索引中的单个 shcond 条件。
+ * @param condition 设置索引中的条件表达式。
+ * @returns 无条件或已知条件成立时为 true，未知和不完整的条件为 false。
+ */
+bool WindowsSettingConditionApplies(std::wstring_view condition) {
+    condition = TrimSettingField(condition);
+    if (condition.empty()) return true;
+    constexpr std::wstring_view prefix = L"shcond://v1#";
+    if (!HasSettingPrefix(condition, prefix) || condition.find(L'\0') != std::wstring_view::npos) return false;
+    condition.remove_prefix(prefix.size());
+
+    // 解析测试名、反转标记以及后续的键值对，保留空值用于注册表比较。
+    std::vector<std::wstring_view> fields;
+    for (;;) {
+        const auto separator = condition.find(L';');
+        fields.push_back(condition.substr(0, separator));
+        if (separator == std::wstring_view::npos) break;
+        condition.remove_prefix(separator + 1);
+    }
+    if (fields.size() < 2 || fields.size() % 2 != 0 || (fields[1] != L"0" && fields[1] != L"1")) return false;
+    /**
+     * 按名称读取条件参数。
+     * @param name 参数名称。
+     * @returns 参数值，未提供时无值。
+     */
+    const auto argument = [&](std::wstring_view name) -> std::optional<std::wstring_view> {
+        for (size_t i = 2; i < fields.size(); i += 2) {
+            if (fields[i] == name) return fields[i + 1];
+        }
+        return std::nullopt;
+    };
+
+    // COMCondition 只检查 CLSID 注册，不尝试激活组件。
+    const auto test = fields[0];
+    std::optional<bool> holds;
+    if (test == L"RegkeyExists" || test == L"RegvalExists" || test == L"RegvalEquals") {
+        holds = TestWindowsSettingRegistry(test, argument(L"Regkey").value_or(L""), argument(L"Regval"), argument(L"RegvalExpected"));
+    } else if (test == L"COMCondition") {
+        const auto clsid = argument(L"CLSID").value_or(L"");
+        GUID guid{};
+        if (clsid.size() == 38 && clsid.front() == L'{' && clsid.back() == L'}' &&
+            SUCCEEDED(CLSIDFromString(std::wstring(clsid).c_str(), &guid))) {
+            std::unique_ptr<std::remove_pointer_t<HKEY>, decltype(&RegCloseKey)> key(
+                OpenWindowsSettingKey(L"HKEY_CLASSES_ROOT\\CLSID\\" + std::wstring(clsid)), RegCloseKey);
+            holds = static_cast<bool>(key);
+        }
+    } else if (test == L"IsUserAdmin") {
+        holds = WindowsSettingUserIsAdmin();
+    } else if (test == L"IsServer") {
+        holds = IsWindowsServer();
+    } else if (test == L"SkuEquals") {
+        holds = WindowsSettingSkuMatches(argument(L"Sku").value_or(L""));
+    } else if (test == L"IsPenAvailable") {
+        holds = (GetSystemMetrics(SM_DIGITIZER) & (NID_INTEGRATED_PEN | NID_EXTERNAL_PEN)) != 0;
+    } else if (test == L"IsTouchAvailable") {
+        holds = (GetSystemMetrics(SM_DIGITIZER) & (NID_INTEGRATED_TOUCH | NID_EXTERNAL_TOUCH)) != 0;
+    } else if (test == L"IsTabletPC") {
+        holds = GetSystemMetrics(SM_TABLETPC) != 0;
+    } else if (test == L"IsMobilePC") {
+        SYSTEM_POWER_STATUS status{};
+        if (GetSystemPowerStatus(&status)) holds = status.BatteryFlag != 255 && !(status.BatteryFlag & 128);
+    } else if (test == L"IsMachineOnDomain") {
+        LPWSTR name = nullptr;
+        NETSETUP_JOIN_STATUS status = NetSetupUnknownStatus;
+        if (NetGetJoinInformation(nullptr, &name, &status) == NERR_Success) holds = status == NetSetupDomainName;
+        if (name) NetApiBufferFree(name);
+    }
+
+    // 只反转已经识别且成功求值的条件。
+    return holds.has_value() && (*holds != (fields[1] == L"1"));
+}
+
+/**
+ * 验证并复制设置目录接口传入的 JS 字符串数组。
+ * @param info N-API 调用参数。
+ * @returns 独立于 JS 环境的字符串列表，参数无效时无值。
+ * @throws 首个参数不是字符串数组时抛出 TypeError。
+ */
+std::optional<std::vector<std::wstring>> ReadSettingStringArray(const Napi::CallbackInfo& info) {
+    if (info.Length() && info[0].IsArray()) {
+        const auto array = info[0].As<Napi::Array>();
+        const auto count = array.Length();
+        std::vector<std::wstring> values;
+        values.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const Napi::Value item = array.Get(i);
+            if (info.Env().IsExceptionPending()) return std::nullopt;
+            if (!item.IsString()) break;
+            values.push_back(ReadSettingString(item.As<Napi::String>()));
+        }
+        if (values.size() == count) return values;
+    }
+    Napi::TypeError::New(info.Env(), "Expected an array of strings").ThrowAsJavaScriptException();
+    return std::nullopt;
+}
+
+class WindowsSettingsWorker : public Napi::AsyncWorker {
+public:
+    enum class Operation { Strings, Icon, Environment };
+
+    /**
+     * 保存任务输入和用于向 JS 发布结果的 Promise。
+     * @param operation 后台任务类型。
+     * @param inputs 待处理的引用或条件。
+     * @param deferred 用于完成任务的 Promise 句柄。
+     * @returns 无返回值。
+     */
+    WindowsSettingsWorker(Operation operation, std::vector<std::wstring> inputs, Napi::Promise::Deferred deferred)
+        : Napi::AsyncWorker(deferred.Env()), operation_(operation), inputs_(std::move(inputs)), deferred_(deferred) {}
+
+    /**
+     * 在工作线程处理设置资源，并对重复的索引字段复用本批结果。
+     * @returns 无返回值。
+     */
+    void Execute() override {
+        if (operation_ == Operation::Environment) {
+            language_ = GetUserDefaultUILanguage();
+            std::map<std::wstring_view, bool> cache;
+            applies_.reserve(inputs_.size());
+            for (const auto& condition : inputs_) {
+                auto [value, inserted] = cache.try_emplace(condition, false);
+                if (inserted) value->second = WindowsSettingConditionApplies(condition);
+                applies_.push_back(value->second);
+            }
+            return;
+        }
+
+        // Shell API 只在本工作线程的 COM 生命周期内调用。
+        SettingsComApartment com;
+        if (!com.IsReady()) return;
+        if (operation_ == Operation::Icon) {
+            icon_ = ExtractWindowsSettingIcon(inputs_.front());
+        } else {
+            std::map<std::wstring_view, std::wstring> cache;
+            strings_.reserve(inputs_.size());
+            for (const auto& reference : inputs_) {
+                auto [value, inserted] = cache.try_emplace(reference);
+                if (inserted) value->second = LoadWindowsSettingString(reference);
+                strings_.push_back(value->second);
+            }
+        }
+    }
+
+    /**
+     * 在 JS 线程发布结果并保持数组与输入位置一一对应。
+     * @returns 无返回值。
+     */
+    void OnOK() override {
+        const auto env = Env();
+        if (operation_ == Operation::Icon) {
+            deferred_.Resolve(icon_.empty() ? env.Null() : Napi::Buffer<unsigned char>::Copy(env, icon_.data(), icon_.size()));
+            return;
+        }
+        auto values = Napi::Array::New(env, inputs_.size());
+        if (operation_ == Operation::Strings) {
+            for (uint32_t i = 0; i < inputs_.size(); ++i) {
+                if (i >= strings_.size() || strings_[i].empty()) {
+                    values.Set(i, env.Null());
+                } else {
+                    const auto& text = strings_[i];
+                    values.Set(i, Napi::String::New(env, std::u16string(text.begin(), text.end())));
+                }
+            }
+            deferred_.Resolve(values);
+        } else {
+            for (uint32_t i = 0; i < applies_.size(); ++i) values.Set(i, Napi::Boolean::New(env, applies_[i]));
+            auto result = Napi::Object::New(env);
+            result.Set("language", Napi::Number::New(env, language_));
+            result.Set("applies", values);
+            deferred_.Resolve(result);
+        }
+    }
+
+    /**
+     * 将后台工作失败传给 Promise 调用方。
+     * @param error 工作线程报告的错误。
+     * @returns 无返回值。
+     */
+    void OnError(const Napi::Error& error) override { deferred_.Reject(error.Value()); }
+
+private:
+    Operation operation_;
+    std::vector<std::wstring> inputs_;
+    Napi::Promise::Deferred deferred_;
+    std::vector<std::wstring> strings_;
+    std::vector<unsigned char> icon_;
+    LANGID language_ = 0;
+    std::vector<bool> applies_;
+};
+
+/**
+ * 将 Windows 设置资源任务提交到 N-API 工作队列。
+ * @param env JS 环境。
+ * @param operation 后台任务类型。
+ * @param inputs 已校验的任务输入。
+ * @returns 在 JS 线程发布任务结果的 Promise。
+ */
+Napi::Promise QueueWindowsSettingsWork(Napi::Env env, WindowsSettingsWorker::Operation operation,
+    std::vector<std::wstring> inputs) {
+    auto deferred = Napi::Promise::Deferred::New(env);
+    auto* worker = new WindowsSettingsWorker(operation, std::move(inputs), deferred);
+    worker->Queue();
+    return deferred.Promise();
+}
+
+/**
+ * 批量解析 Windows 设置索引的本地化字符串。
+ * @param info 包含字符串引用数组的调用参数。
+ * @returns 解析为按原位置排列的字符串或 null 数组的 Promise。
+ * @throws 首个参数不是字符串数组时抛出 TypeError。
+ */
+Napi::Value ResolveWindowsSettingStrings(const Napi::CallbackInfo& info) {
+    auto inputs = ReadSettingStringArray(info);
+    if (!inputs) return info.Env().Undefined();
+    return QueueWindowsSettingsWork(info.Env(), WindowsSettingsWorker::Operation::Strings, std::move(*inputs));
+}
+
+/**
+ * 获取 Windows 设置图标的 PNG 数据。
+ * @param info 包含图标源字符串的调用参数。
+ * @returns 解析为 PNG Buffer 或 null 的 Promise。
+ * @throws 首个参数不是字符串时抛出 TypeError。
+ */
+Napi::Value GetWindowsSettingIcon(const Napi::CallbackInfo& info) {
+    if (!info.Length() || !info[0].IsString()) {
+        Napi::TypeError::New(info.Env(), "Expected an icon source string").ThrowAsJavaScriptException();
+        return info.Env().Undefined();
+    }
+    std::vector<std::wstring> inputs;
+    inputs.push_back(ReadSettingString(info[0].As<Napi::String>()));
+    return QueueWindowsSettingsWork(info.Env(), WindowsSettingsWorker::Operation::Icon, std::move(inputs));
+}
+
+/**
+ * 获取 Windows UI 语言和设置目录条件的适用结果。
+ * @param info 包含条件字符串数组的调用参数。
+ * @returns 解析为包含 LANGID 和按原位置排列的布尔数组的 Promise。
+ * @throws 首个参数不是字符串数组时抛出 TypeError。
+ */
+Napi::Value GetWindowsSettingsEnvironment(const Napi::CallbackInfo& info) {
+    auto inputs = ReadSettingStringArray(info);
+    if (!inputs) return info.Env().Undefined();
+    return QueueWindowsSettingsWork(info.Env(), WindowsSettingsWorker::Operation::Environment, std::move(*inputs));
+}
+
+} // namespace
+
 // ==================== MUI 资源字符串解析 ====================
 
 // 从 DLL/MUI 文件加载字符串资源
@@ -7243,6 +7814,10 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("launchUwpApp", Napi::Function::New(env, LaunchUwpApp));
     exports.Set("getFileIcon", Napi::Function::New(env, GetFileIcon));
     exports.Set("resolveMuiStrings", Napi::Function::New(env, ResolveMuiStrings));
+    // 设置目录的本地化资源和环境判断由后台工作线程处理。
+    exports.Set("resolveWindowsSettingStrings", Napi::Function::New(env, ResolveWindowsSettingStrings));
+    exports.Set("getWindowsSettingIcon", Napi::Function::New(env, GetWindowsSettingIcon));
+    exports.Set("getWindowsSettingsEnvironment", Napi::Function::New(env, GetWindowsSettingsEnvironment));
     exports.Set("scanWindowsShortcuts", Napi::Function::New(env, ScanWindowsShortcuts));
     exports.Set("unicodeType", Napi::Function::New(env, UnicodeType));
     // 通过 COM IShellWindows 查询 Explorer 窗口的当前文件夹路径
