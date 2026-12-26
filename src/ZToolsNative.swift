@@ -49,6 +49,8 @@ private func createFileIconPNGData(for input: String) -> Data? {
         image = NSWorkspace.shared.icon(forFile: input)
     } else if input == "folder" {
         image = NSWorkspace.shared.icon(forFileType: NSFileTypeForHFSTypeCode(fourCharCode("fldr")))
+    } else if input == "trash" {
+        image = NSImage(named: NSImage.trashFullName) ?? NSImage(named: NSImage.trashEmptyName)
     } else {
         let normalizedType = input.hasPrefix(".") ? String(input.dropFirst()) : input
         image = NSWorkspace.shared.icon(forFileType: normalizedType)
@@ -2118,6 +2120,95 @@ private func escapeAppleScriptString(_ string: String) -> String {
     return string
         .replacingOccurrences(of: "\\", with: "\\\\")
         .replacingOccurrences(of: "\"", with: "\\\"")
+}
+
+// MARK: - Trash (macOS 废纸篓)
+
+/// 串行队列：保证后台线程上的 Finder NSAppleScript 调用严格串行执行。
+private let trashScriptQueue = DispatchQueue(label: "top.z-tools.native.trash")
+
+/// 在独立 autoreleasepool 与串行队列中执行 Finder AppleScript，返回描述结果与错误信息。
+/// - Parameter source: AppleScript 源码
+/// - Returns: `(descriptor, errorNumber, errorMessage)` 元组
+private func executeFinderTrashScript(_ source: String) -> (NSAppleEventDescriptor?, Int, String?) {
+    return trashScriptQueue.sync {
+        autoreleasepool {
+            guard let scriptObject = NSAppleScript(source: source) else {
+                return (nil, -1, "Failed to initialize NSAppleScript")
+            }
+            var errorDict: NSDictionary?
+            let output = scriptObject.executeAndReturnError(&errorDict)
+            if let errorDict = errorDict {
+                let errorNumber = (errorDict[NSAppleScript.errorNumber] as? Int) ?? -1
+                let errorMessage =
+                    (errorDict[NSAppleScript.errorMessage] as? String) ??
+                    (errorDict[NSAppleScript.errorBriefMessage] as? String) ??
+                    "AppleScript execution failed"
+                return (nil, errorNumber, errorMessage)
+            }
+            return (output, 0, nil)
+        }
+    }
+}
+
+/// 查询 macOS 废纸篓当前包含的项目数量。
+/// - Returns: 调用方需使用 `free()` 释放的 JSON 字符串指针
+@_cdecl("queryTrash")
+public func queryTrash() -> UnsafeMutablePointer<CChar>? {
+    let script = """
+    tell application "Finder"
+        return count of items of trash
+    end tell
+    """
+    let (output, errorNumber, errorMessage) = executeFinderTrashScript(script)
+    if let errorMessage = errorMessage {
+        let json = "{\"success\":false,\"itemCount\":-1,\"totalSize\":-1,\"errorNumber\":\(errorNumber),\"error\":\"\(escapeJSON(errorMessage))\"}"
+        return strdup(json)
+    }
+
+    let itemCount = Int(output?.int32Value ?? 0)
+    let json = "{\"success\":true,\"itemCount\":\(itemCount),\"totalSize\":-1}"
+    return strdup(json)
+}
+
+/// 清倒 macOS 废纸篓（通过 Finder 执行，覆盖外接卷且无需完全磁盘访问权限）。
+/// 不修改 Finder 全局 `warns before emptying` 偏好，避免并发或异常退出永久改写用户设置。
+/// - Parameter noConfirmation: 保留签名兼容位（macOS 侧不再改写 Finder 全局确认偏好）
+/// - Returns: 调用方需使用 `free()` 释放的 JSON 字符串指针
+@_cdecl("emptyTrash")
+public func emptyTrash(_ noConfirmation: Int32) -> UnsafeMutablePointer<CChar>? {
+    _ = noConfirmation
+    let countScript = """
+    tell application "Finder"
+        return count of items of trash
+    end tell
+    """
+    let (countOutput, countErrNum, countErrMsg) = executeFinderTrashScript(countScript)
+    if let countErrMsg = countErrMsg {
+        let json = "{\"success\":false,\"alreadyEmpty\":false,\"itemCount\":-1,\"totalSize\":-1,\"errorNumber\":\(countErrNum),\"error\":\"\(escapeJSON(countErrMsg))\"}"
+        return strdup(json)
+    }
+
+    let itemCount = Int(countOutput?.int32Value ?? 0)
+    if itemCount == 0 {
+        return strdup("{\"success\":true,\"alreadyEmpty\":true,\"itemCount\":0,\"totalSize\":-1}")
+    }
+
+    // 直接请求 Finder 清倒废纸篓，避免临时修改全局 warns before emptying 引发并发或崩溃后偏好泄漏。
+    let emptyScript = """
+    tell application "Finder"
+        empty trash
+    end tell
+    """
+
+    let (_, emptyErrNum, emptyErrMsg) = executeFinderTrashScript(emptyScript)
+    if let emptyErrMsg = emptyErrMsg {
+        let json = "{\"success\":false,\"alreadyEmpty\":false,\"itemCount\":\(itemCount),\"totalSize\":-1,\"errorNumber\":\(emptyErrNum),\"error\":\"\(escapeJSON(emptyErrMsg))\"}"
+        return strdup(json)
+    }
+
+    let json = "{\"success\":true,\"alreadyEmpty\":false,\"itemCount\":\(itemCount),\"totalSize\":-1}"
+    return strdup(json)
 }
 
 // MARK: - Helper Functions (Utilities)

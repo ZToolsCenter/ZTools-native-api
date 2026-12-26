@@ -833,6 +833,58 @@ function launchCuiShell(shell, currentDirectory) {
 }
 
 /**
+ * 跨平台回收站 / 废纸篓原生管理类。
+ * - Windows: 使用 SHQueryRecycleBinW / SHEmptyRecycleBinW（无命令行弹窗）
+ * - macOS: 使用 Finder AppleScript（支持多卷且无需完全磁盘访问权限）
+ */
+class TrashManager {
+  /**
+   * 检测当前原生模块（含 macOS Swift 动态库）是否实际支持回收站 / 废纸篓原生能力。
+   * @returns {boolean} 底层符号已就绪时返回 true
+   */
+  static isSupported() {
+    if (typeof addon.isTrashSupported === 'function') {
+      return Boolean(addon.isTrashSupported());
+    }
+    return typeof addon.queryTrash === 'function' && typeof addon.emptyTrash === 'function';
+  }
+
+  /**
+   * 异步查询系统回收站 / 废纸篓的项目数量与占用空间。
+   * @returns {Promise<{success: boolean, itemCount: number, totalSize: number, hresult?: number, errorNumber?: number, error?: string}>} 查询结果
+   */
+  static query() {
+    if (typeof addon.queryTrash !== 'function') {
+      return Promise.resolve({
+        success: false,
+        itemCount: -1,
+        totalSize: -1,
+        error: `queryTrash is not supported on ${platform}`
+      });
+    }
+    return addon.queryTrash();
+  }
+
+  /**
+   * 异步清空系统回收站 / 废纸篓。
+   * @param {{noConfirmation?: boolean, noProgressUi?: boolean, noSound?: boolean}} [options] 清空选项
+   * @returns {Promise<{success: boolean, alreadyEmpty: boolean, itemCount: number, totalSize: number, hresult?: number, errorNumber?: number, error?: string}>} 清空结果
+   */
+  static empty(options = {}) {
+    if (typeof addon.emptyTrash !== 'function') {
+      return Promise.resolve({
+        success: false,
+        alreadyEmpty: false,
+        itemCount: -1,
+        totalSize: -1,
+        error: `emptyTrash is not supported on ${platform}`
+      });
+    }
+    return addon.emptyTrash(options);
+  }
+}
+
+/**
  * Provider 桥接层：让原生层（任意 native 线程上的 C++/Swift 代码）调用 JS 侧注册的方法。
  *
  * 典型用法（宿主侧，如 ZTools 主进程把 provider 能力交给原生层）：
@@ -995,6 +1047,7 @@ module.exports = {
   UwpManager,
   MuiResolver,
   WindowsShortcutScanner,
+  TrashManager,
   ProviderBridge,
   getSelectedContent,
   launchCuiShell
