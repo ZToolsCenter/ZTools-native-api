@@ -6,6 +6,11 @@
 const assert = require('assert');
 const { TrashManager } = require('../index');
 
+/**
+ * 验证原生回收站接口及 macOS 后台查询的稳定性。
+ * @returns {Promise<void>} 所有选定检查完成后结束。
+ * @throws {Error} 原生调用或结果校验失败时抛出。
+ */
 async function main() {
   // 校验原生能力检测接口。
   const supported = TrashManager.isSupported();
@@ -26,6 +31,19 @@ async function main() {
     assert.strictEqual(info.success, true, `Windows queryTrash should succeed: ${info.error}`);
     assert.ok(info.itemCount >= 0, 'itemCount should be >= 0');
     assert.ok(info.totalSize >= 0, 'totalSize should be >= 0');
+  }
+
+  if (process.platform === 'darwin') {
+    assert.strictEqual(supported, true, 'macOS should load both Swift trash symbols');
+    assert.strictEqual(info.success, true, `Finder query failed: ${info.error}`);
+
+    // Rosetta 下后台 NSAppleScript 曾在并发请求时超时 (-1712)，仅检查只读查询。
+    const results = await Promise.all(Array.from({ length: 16 }, () => TrashManager.query()));
+    for (const result of results) {
+      assert.strictEqual(result.success, true, `Finder query failed: ${result.error}`);
+      assert.ok(Number.isInteger(result.itemCount) && result.itemCount >= 0);
+      assert.strictEqual(result.totalSize, -1);
+    }
   }
 
   if (process.argv.includes('--empty')) {

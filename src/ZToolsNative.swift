@@ -2124,91 +2124,91 @@ private func escapeAppleScriptString(_ string: String) -> String {
 
 // MARK: - Trash (macOS 废纸篓)
 
-/// 串行队列：保证后台线程上的 Finder NSAppleScript 调用严格串行执行。
-private let trashScriptQueue = DispatchQueue(label: "top.z-tools.native.trash")
+/// 将预检与清倒作为一次操作串行执行，防止两个请求同时读到非空状态。
+private let trashEventQueue = DispatchQueue(label: "top.z-tools.native.trash")
 
-/// 在独立 autoreleasepool 与串行队列中执行 Finder AppleScript，返回描述结果与错误信息。
-/// - Parameter source: AppleScript 源码
-/// - Returns: `(descriptor, errorNumber, errorMessage)` 元组
-private func executeFinderTrashScript(_ source: String) -> (NSAppleEventDescriptor?, Int, String?) {
-    return trashScriptQueue.sync {
+/// 直接发送 Finder 字典中的 count 或 empty 事件，避免 Rosetta 下后台 NSAppleScript 偶发等待两分钟。
+/// - Parameter empty: 为 true 时发送清倒事件，调用前必须已确认废纸篓非空。
+/// - Returns: Finder 的响应，查询时 direct object 为项目数。
+/// - Throws: 无法构造事件、发送失败或 Finder 返回错误时抛出对应的系统错误。
+private func sendFinderTrashEvent(empty: Bool) throws -> NSAppleEventDescriptor {
+    let event = NSAppleEventDescriptor(
+        eventClass: empty ? fourCharCode("fndr") : AEEventClass(kAECoreSuite),
+        eventID: empty ? AEEventID(kAEEmptyTrash) : AEEventID(kAECountElements),
+        targetDescriptor: NSAppleEventDescriptor(bundleIdentifier: "com.apple.finder"),
+        returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
+    )
+
+    // Finder 的 trash 属性覆盖所有卷，等价于 count of items of trash。
+    if !empty {
+        let property = NSAppleEventDescriptor.record()
+        property.setDescriptor(.init(typeCode: OSType(cProperty)), forKeyword: AEKeyword(keyAEDesiredClass))
+        property.setDescriptor(.null(), forKeyword: AEKeyword(keyAEContainer))
+        property.setDescriptor(.init(enumCode: OSType(formPropertyID)), forKeyword: AEKeyword(keyAEKeyForm))
+        property.setDescriptor(.init(typeCode: fourCharCode("trsh")), forKeyword: AEKeyword(keyAEKeyData))
+        guard let trash = property.coerce(toDescriptorType: DescType(typeObjectSpecifier)) else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errAECoercionFail))
+        }
+        event.setParam(trash, forKeyword: AEKeyword(keyDirectObject))
+        event.setParam(.init(typeCode: OSType(cObject)), forKeyword: AEKeyword(keyAEObjectClass))
+    }
+
+    // 保留 Finder 交互与确认偏好。清倒超时后结果未知，禁止自动重发。
+    let reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: empty ? 120 : 15)
+    if let number = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value, number != 0 {
+        let message = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorString))?.stringValue
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(number),
+                      userInfo: message.map { [NSLocalizedDescriptionKey: $0] })
+    }
+    return reply
+}
+
+/// 在同一串行队列中查询并按需清倒废纸篓，保留 Finder 原始错误码。
+/// - Parameter empty: 是否在预检成功且非空后清倒。
+/// - Returns: 调用方需使用 free() 释放的 JSON 字符串指针，序列化失败时为 nil。
+private func performTrashOperation(empty: Bool) -> UnsafeMutablePointer<CChar>? {
+    return trashEventQueue.sync {
         autoreleasepool {
-            guard let scriptObject = NSAppleScript(source: source) else {
-                return (nil, -1, "Failed to initialize NSAppleScript")
+            var result: [String: Any] = ["success": false, "itemCount": -1, "totalSize": -1]
+            if empty { result["alreadyEmpty"] = false }
+            do {
+                // 缺失或不可解析的计数不能当作空桶，也不能继续清倒。
+                let reply = try sendFinderTrashEvent(empty: false)
+                guard let count = reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?
+                    .coerce(toDescriptorType: DescType(typeSInt32))?.int32Value, count >= 0 else {
+                    throw NSError(domain: NSOSStatusErrorDomain, code: Int(errAECoercionFail))
+                }
+                result["itemCount"] = count
+                if empty {
+                    result["alreadyEmpty"] = count == 0
+                    if count > 0 { _ = try sendFinderTrashEvent(empty: true) }
+                }
+                result["success"] = true
+            } catch let error as NSError {
+                // 包括自动化权限拒绝 (-1743)、取消和超时，供宿主区分处理。
+                result["errorNumber"] = error.code
+                result["error"] = error.localizedDescription
             }
-            var errorDict: NSDictionary?
-            let output = scriptObject.executeAndReturnError(&errorDict)
-            if let errorDict = errorDict {
-                let errorNumber = (errorDict[NSAppleScript.errorNumber] as? Int) ?? -1
-                let errorMessage =
-                    (errorDict[NSAppleScript.errorMessage] as? String) ??
-                    (errorDict[NSAppleScript.errorBriefMessage] as? String) ??
-                    "AppleScript execution failed"
-                return (nil, errorNumber, errorMessage)
-            }
-            return (output, 0, nil)
+            guard let data = try? JSONSerialization.data(withJSONObject: result),
+                  let json = String(data: data, encoding: .utf8) else { return nil }
+            return strdup(json)
         }
     }
 }
 
-/// 查询 macOS 废纸篓当前包含的项目数量。
-/// - Returns: 调用方需使用 `free()` 释放的 JSON 字符串指针
+/// 查询所有卷的废纸篓项目总数。
+/// - Returns: 调用方需使用 free() 释放的 JSON 字符串指针。
 @_cdecl("queryTrash")
 public func queryTrash() -> UnsafeMutablePointer<CChar>? {
-    let script = """
-    tell application "Finder"
-        return count of items of trash
-    end tell
-    """
-    let (output, errorNumber, errorMessage) = executeFinderTrashScript(script)
-    if let errorMessage = errorMessage {
-        let json = "{\"success\":false,\"itemCount\":-1,\"totalSize\":-1,\"errorNumber\":\(errorNumber),\"error\":\"\(escapeJSON(errorMessage))\"}"
-        return strdup(json)
-    }
-
-    let itemCount = Int(output?.int32Value ?? 0)
-    let json = "{\"success\":true,\"itemCount\":\(itemCount),\"totalSize\":-1}"
-    return strdup(json)
+    return performTrashOperation(empty: false)
 }
 
-/// 清倒 macOS 废纸篓（通过 Finder 执行，覆盖外接卷且无需完全磁盘访问权限）。
-/// 不修改 Finder 全局 `warns before emptying` 偏好，避免并发或异常退出永久改写用户设置。
-/// - Parameter noConfirmation: 保留签名兼容位（macOS 侧不再改写 Finder 全局确认偏好）
-/// - Returns: 调用方需使用 `free()` 释放的 JSON 字符串指针
+/// 请求 Finder 清倒废纸篓，不修改系统确认偏好。
+/// - Parameter noConfirmation: 仅为兼容跨平台接口而保留。
+/// - Returns: 调用方需使用 free() 释放的 JSON 字符串指针。
 @_cdecl("emptyTrash")
 public func emptyTrash(_ noConfirmation: Int32) -> UnsafeMutablePointer<CChar>? {
-    _ = noConfirmation
-    let countScript = """
-    tell application "Finder"
-        return count of items of trash
-    end tell
-    """
-    let (countOutput, countErrNum, countErrMsg) = executeFinderTrashScript(countScript)
-    if let countErrMsg = countErrMsg {
-        let json = "{\"success\":false,\"alreadyEmpty\":false,\"itemCount\":-1,\"totalSize\":-1,\"errorNumber\":\(countErrNum),\"error\":\"\(escapeJSON(countErrMsg))\"}"
-        return strdup(json)
-    }
-
-    let itemCount = Int(countOutput?.int32Value ?? 0)
-    if itemCount == 0 {
-        return strdup("{\"success\":true,\"alreadyEmpty\":true,\"itemCount\":0,\"totalSize\":-1}")
-    }
-
-    // 直接请求 Finder 清倒废纸篓，避免临时修改全局 warns before emptying 引发并发或崩溃后偏好泄漏。
-    let emptyScript = """
-    tell application "Finder"
-        empty trash
-    end tell
-    """
-
-    let (_, emptyErrNum, emptyErrMsg) = executeFinderTrashScript(emptyScript)
-    if let emptyErrMsg = emptyErrMsg {
-        let json = "{\"success\":false,\"alreadyEmpty\":false,\"itemCount\":\(itemCount),\"totalSize\":-1,\"errorNumber\":\(emptyErrNum),\"error\":\"\(escapeJSON(emptyErrMsg))\"}"
-        return strdup(json)
-    }
-
-    let json = "{\"success\":true,\"alreadyEmpty\":false,\"itemCount\":\(itemCount),\"totalSize\":-1}"
-    return strdup(json)
+    return performTrashOperation(empty: true)
 }
 
 // MARK: - Helper Functions (Utilities)

@@ -835,7 +835,7 @@ function launchCuiShell(shell, currentDirectory) {
 /**
  * 跨平台回收站 / 废纸篓原生管理类。
  * - Windows: 使用 SHQueryRecycleBinW / SHEmptyRecycleBinW（无命令行弹窗）
- * - macOS: 使用 Finder AppleScript（支持多卷且无需完全磁盘访问权限）
+ * - macOS: 通过 Apple Event 直接请求 Finder（支持多卷，需允许自动化）
  */
 class TrashManager {
   /**
