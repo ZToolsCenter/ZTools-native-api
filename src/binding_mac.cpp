@@ -43,6 +43,8 @@ typedef void (*StopColorPickerFunc)();                             // 停止取�
 typedef void *(*FetchFileIconFunc)(const char *, size_t *);        // 获取文件图标 PNG
 typedef char *(*GetAllFinderWindowsFunc)();                        // 获取所有 Finder 窗口
 typedef int (*SetAddressBarFunc)(const char *, const char *);       // 设置 Finder/文件对话框地址
+typedef char *(*QueryTrashFunc)();                                  // 查询废纸篓项目数（返回 JSON）
+typedef char *(*EmptyTrashFunc)(int32_t);                           // 清倒废纸篓（返回 JSON）
 typedef void (*ScreenshotResultCB)(const char *);                   // 截图会话结果回调（JSON 字符串）
 typedef int (*PrimeScreenshotFrameFunc)();                          // 预抓整屏帧（返回 1/0）
 typedef int (*StartRegionCaptureFunc)(const char *, ScreenshotResultCB); // 启动区域截图会话（返回 1 受理/0 拒绝）
@@ -86,6 +88,8 @@ static StopColorPickerFunc stopColorPickerFunc = nullptr;
 static FetchFileIconFunc fetchFileIconFunc = nullptr;
 static GetAllFinderWindowsFunc getAllFinderWindowsFunc = nullptr;
 static SetAddressBarFunc setAddressBarFunc = nullptr;
+static QueryTrashFunc queryTrashFunc = nullptr;
+static EmptyTrashFunc emptyTrashFunc = nullptr;
 static std::atomic<bool> g_isPaused{false}; // 剪贴板监控暂停状态
 
 static std::atomic<bool> g_selectionCaptureInProgress{false};
@@ -334,6 +338,10 @@ bool LoadSwiftLibrary(Napi::Env env) {
       (GetAllFinderWindowsFunc)dlsym(swiftLibHandle, "getAllFinderWindows");
   setAddressBarFunc =
       (SetAddressBarFunc)dlsym(swiftLibHandle, "setAddressBar");
+  queryTrashFunc =
+      (QueryTrashFunc)dlsym(swiftLibHandle, "queryTrash");
+  emptyTrashFunc =
+      (EmptyTrashFunc)dlsym(swiftLibHandle, "emptyTrash");
   primeScreenshotFrameFunc =
       (PrimeScreenshotFrameFunc)dlsym(swiftLibHandle, "primeScreenshotFrame");
   startRegionCaptureFunc =
@@ -1547,6 +1555,221 @@ static Napi::Value UseAppKitWindowCornerMask(const Napi::CallbackInfo &info) {
   return Napi::Boolean::New(env, true);
 }
 
+/**
+ * 解析 Swift 返回的 JSON 文本为 N-API 对象。
+ * @param env 当前 Node-API 环境。
+ * @param jsonText Swift 返回的 JSON 字符串。
+ * @returns 解析后的 JS 值；解析失败时返回带错误信息的普通对象。
+ */
+static Napi::Value ParseSwiftJsonResult(Napi::Env env, const std::string &jsonText) {
+  Napi::Object jsonObj = env.Global().Get("JSON").As<Napi::Object>();
+  Napi::Function parseFn = jsonObj.Get("parse").As<Napi::Function>();
+  Napi::Value parsed = parseFn.Call(jsonObj, {Napi::String::New(env, jsonText)});
+  if (env.IsExceptionPending()) {
+    env.GetAndClearPendingException();
+    Napi::Object fallback = Napi::Object::New(env);
+    fallback.Set("success", Napi::Boolean::New(env, false));
+    fallback.Set("itemCount", Napi::Number::New(env, -1));
+    fallback.Set("totalSize", Napi::Number::New(env, -1));
+    fallback.Set("error", Napi::String::New(env, "Failed to parse native trash JSON response"));
+    return fallback;
+  }
+  return parsed;
+}
+
+/**
+ * 在后台线程调用 Swift 查询 macOS 废纸篓状态，避免阻塞主线程。
+ */
+class MacQueryTrashWorker : public Napi::AsyncWorker {
+ public:
+  /**
+   * 构造 macOS 废纸篓查询后台任务。
+   * @param env 当前 Node-API 环境。
+   * @param deferred 用于回传结果的 Promise Deferred。
+   * @param fn Swift 侧导出的 queryTrash 函数指针。
+   * @returns 无返回值。
+   */
+  MacQueryTrashWorker(Napi::Env env, Napi::Promise::Deferred deferred, QueryTrashFunc fn)
+      : Napi::AsyncWorker(env), deferred_(deferred), fn_(fn) {}
+
+  /**
+   * 在后台线程执行 Swift 查询并回收其分配的 JSON 缓冲区。
+   * @returns 无返回值。
+   */
+  void Execute() override {
+    char *raw = fn_();
+    if (raw != nullptr) {
+      json_.assign(raw);
+      std::free(raw);
+    } else {
+      json_ = "{\"success\":false,\"itemCount\":-1,\"totalSize\":-1,\"error\":\"queryTrash returned null\"}";
+    }
+  }
+
+  /**
+   * 在 JS 线程解析 JSON 并兑现查询 Promise。
+   * @returns 无返回值。
+   */
+  void OnOK() override {
+    deferred_.Resolve(ParseSwiftJsonResult(Env(), json_));
+  }
+
+  /**
+   * 后台任务执行异常时拒绝查询 Promise。
+   * @param error 后台任务捕获到的异常。
+   * @returns 无返回值。
+   */
+  void OnError(const Napi::Error &error) override {
+    ZLOG_ERROR("trash", "queryTrash worker rejected: %s", error.Message().c_str());
+    deferred_.Reject(error.Value());
+  }
+
+ private:
+  Napi::Promise::Deferred deferred_;
+  QueryTrashFunc fn_;
+  std::string json_;
+};
+
+/**
+ * 在后台线程调用 Swift 清倒 macOS 废纸篓，避免大文件清理阻塞主线程。
+ */
+class MacEmptyTrashWorker : public Napi::AsyncWorker {
+ public:
+  /**
+   * 构造 macOS 废纸篓清倒后台任务。
+   * @param env 当前 Node-API 环境。
+   * @param deferred 用于回传结果的 Promise Deferred。
+   * @param fn Swift 侧导出的 emptyTrash 函数指针。
+   * @param noConfirmation 兼容保留的确认位参数。
+   * @returns 无返回值。
+   */
+  MacEmptyTrashWorker(Napi::Env env, Napi::Promise::Deferred deferred, EmptyTrashFunc fn,
+                      int32_t noConfirmation)
+      : Napi::AsyncWorker(env),
+        deferred_(deferred),
+        fn_(fn),
+        noConfirmation_(noConfirmation) {}
+
+  /**
+   * 在后台线程执行 Swift 清倒并回收其分配的 JSON 缓冲区。
+   * @returns 无返回值。
+   */
+  void Execute() override {
+    char *raw = fn_(noConfirmation_);
+    if (raw != nullptr) {
+      json_.assign(raw);
+      std::free(raw);
+    } else {
+      json_ = "{\"success\":false,\"alreadyEmpty\":false,\"itemCount\":-1,\"totalSize\":-1,\"error\":\"emptyTrash returned null\"}";
+    }
+  }
+
+  /**
+   * 在 JS 线程解析 JSON 并兑现清倒 Promise。
+   * @returns 无返回值。
+   */
+  void OnOK() override {
+    deferred_.Resolve(ParseSwiftJsonResult(Env(), json_));
+  }
+
+  /**
+   * 后台任务执行异常时拒绝清倒 Promise。
+   * @param error 后台任务捕获到的异常。
+   * @returns 无返回值。
+   */
+  void OnError(const Napi::Error &error) override {
+    ZLOG_ERROR("trash", "emptyTrash worker rejected: %s", error.Message().c_str());
+    deferred_.Reject(error.Value());
+  }
+
+ private:
+  Napi::Promise::Deferred deferred_;
+  EmptyTrashFunc fn_;
+  int32_t noConfirmation_;
+  std::string json_;
+};
+
+/**
+ * 检测当前加载的 Swift 动态库是否真实导出废纸篓查询与清倒符号。
+ * @param info Node-API 调用上下文。
+ * @returns 两个符号均可用时返回 true，旧版 dylib 缺失符号时返回 false。
+ */
+static Napi::Value IsTrashSupported(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+  const bool supported =
+      LoadSwiftLibrary(env) && queryTrashFunc != nullptr && emptyTrashFunc != nullptr;
+  return Napi::Boolean::New(env, supported);
+}
+
+/**
+ * 异步查询 macOS 废纸篓项目数。
+ * @param info Node-API 调用上下文。
+ * @returns 解析为查询结果对象的 Promise。
+ */
+static Napi::Value QueryTrash(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+  Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+
+  if (!LoadSwiftLibrary(env) || queryTrashFunc == nullptr) {
+    Napi::Object result = Napi::Object::New(env);
+    result.Set("success", Napi::Boolean::New(env, false));
+    result.Set("unsupported", Napi::Boolean::New(env, true));
+    result.Set("itemCount", Napi::Number::New(env, -1));
+    result.Set("totalSize", Napi::Number::New(env, -1));
+    result.Set("error", Napi::String::New(env, "queryTrash is not available in current Swift library"));
+    deferred.Resolve(result);
+    return deferred.Promise();
+  }
+
+  auto *worker = new MacQueryTrashWorker(env, deferred, queryTrashFunc);
+  worker->Queue();
+  return deferred.Promise();
+}
+
+/**
+ * 异步清倒 macOS 废纸篓。
+ * @param info 可选传入 `{ noConfirmation }` 选项对象。
+ * @returns 解析为清倒结果对象的 Promise。
+ * @throws 参数类型非法时抛出 TypeError。
+ */
+static Napi::Value EmptyTrash(const Napi::CallbackInfo &info) {
+  Napi::Env env = info.Env();
+  bool noConfirmation = true;
+
+  if (info.Length() > 0 && !info[0].IsUndefined() && !info[0].IsNull()) {
+    if (!info[0].IsObject() || info[0].IsArray()) {
+      Napi::TypeError::New(env, "options must be an object").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    Napi::Object options = info[0].As<Napi::Object>();
+    Napi::Value noConfirmVal = options.Get("noConfirmation");
+    if (!noConfirmVal.IsUndefined() && !noConfirmVal.IsNull()) {
+      if (!noConfirmVal.IsBoolean()) {
+        Napi::TypeError::New(env, "noConfirmation must be a boolean").ThrowAsJavaScriptException();
+        return env.Undefined();
+      }
+      noConfirmation = noConfirmVal.As<Napi::Boolean>().Value();
+    }
+  }
+
+  Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+  if (!LoadSwiftLibrary(env) || emptyTrashFunc == nullptr) {
+    Napi::Object result = Napi::Object::New(env);
+    result.Set("success", Napi::Boolean::New(env, false));
+    result.Set("unsupported", Napi::Boolean::New(env, true));
+    result.Set("alreadyEmpty", Napi::Boolean::New(env, false));
+    result.Set("itemCount", Napi::Number::New(env, -1));
+    result.Set("totalSize", Napi::Number::New(env, -1));
+    result.Set("error", Napi::String::New(env, "emptyTrash is not available in current Swift library"));
+    deferred.Resolve(result);
+    return deferred.Promise();
+  }
+
+  auto *worker = new MacEmptyTrashWorker(env, deferred, emptyTrashFunc, noConfirmation ? 1 : 0);
+  worker->Queue();
+  return deferred.Promise();
+}
+
 // 模块初始化
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
   // 应用 ZTOOLS_LOG_LEVEL 环境变量（须在其他日志写入前调用）
@@ -1588,6 +1811,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("getFileIcon", Napi::Function::New(env, GetFileIcon));
   exports.Set("getAllExplorerWindows", Napi::Function::New(env, GetAllExplorerWindows));
   exports.Set("setAddressBar", Napi::Function::New(env, SetAddressBar));
+  exports.Set("isTrashSupported", Napi::Function::New(env, IsTrashSupported));
+  exports.Set("queryTrash", Napi::Function::New(env, QueryTrash));
+  exports.Set("emptyTrash", Napi::Function::New(env, EmptyTrash));
   exports.Set("getSelectedContent", Napi::Function::New(env, GetSelectedContent));
   exports.Set("getSelectedContentAsync", Napi::Function::New(env, GetSelectedContentAsync));
   exports.Set("areModifierKeysPressed", Napi::Function::New(env, AreModifierKeysPressed));

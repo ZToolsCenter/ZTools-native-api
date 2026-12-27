@@ -49,6 +49,8 @@ private func createFileIconPNGData(for input: String) -> Data? {
         image = NSWorkspace.shared.icon(forFile: input)
     } else if input == "folder" {
         image = NSWorkspace.shared.icon(forFileType: NSFileTypeForHFSTypeCode(fourCharCode("fldr")))
+    } else if input == "trash" {
+        image = NSImage(named: NSImage.trashFullName) ?? NSImage(named: NSImage.trashEmptyName)
     } else {
         let normalizedType = input.hasPrefix(".") ? String(input.dropFirst()) : input
         image = NSWorkspace.shared.icon(forFileType: normalizedType)
@@ -2118,6 +2120,95 @@ private func escapeAppleScriptString(_ string: String) -> String {
     return string
         .replacingOccurrences(of: "\\", with: "\\\\")
         .replacingOccurrences(of: "\"", with: "\\\"")
+}
+
+// MARK: - Trash (macOS 废纸篓)
+
+/// 将预检与清倒作为一次操作串行执行，防止两个请求同时读到非空状态。
+private let trashEventQueue = DispatchQueue(label: "top.z-tools.native.trash")
+
+/// 直接发送 Finder 字典中的 count 或 empty 事件，避免 Rosetta 下后台 NSAppleScript 偶发等待两分钟。
+/// - Parameter empty: 为 true 时发送清倒事件，调用前必须已确认废纸篓非空。
+/// - Returns: Finder 的响应，查询时 direct object 为项目数。
+/// - Throws: 无法构造事件、发送失败或 Finder 返回错误时抛出对应的系统错误。
+private func sendFinderTrashEvent(empty: Bool) throws -> NSAppleEventDescriptor {
+    let event = NSAppleEventDescriptor(
+        eventClass: empty ? fourCharCode("fndr") : AEEventClass(kAECoreSuite),
+        eventID: empty ? AEEventID(kAEEmptyTrash) : AEEventID(kAECountElements),
+        targetDescriptor: NSAppleEventDescriptor(bundleIdentifier: "com.apple.finder"),
+        returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
+    )
+
+    // Finder 的 trash 属性覆盖所有卷，等价于 count of items of trash。
+    if !empty {
+        let property = NSAppleEventDescriptor.record()
+        property.setDescriptor(.init(typeCode: OSType(cProperty)), forKeyword: AEKeyword(keyAEDesiredClass))
+        property.setDescriptor(.null(), forKeyword: AEKeyword(keyAEContainer))
+        property.setDescriptor(.init(enumCode: OSType(formPropertyID)), forKeyword: AEKeyword(keyAEKeyForm))
+        property.setDescriptor(.init(typeCode: fourCharCode("trsh")), forKeyword: AEKeyword(keyAEKeyData))
+        guard let trash = property.coerce(toDescriptorType: DescType(typeObjectSpecifier)) else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errAECoercionFail))
+        }
+        event.setParam(trash, forKeyword: AEKeyword(keyDirectObject))
+        event.setParam(.init(typeCode: OSType(cObject)), forKeyword: AEKeyword(keyAEObjectClass))
+    }
+
+    // 保留 Finder 交互与确认偏好。清倒超时后结果未知，禁止自动重发。
+    let reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: empty ? 120 : 15)
+    if let number = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value, number != 0 {
+        let message = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorString))?.stringValue
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(number),
+                      userInfo: message.map { [NSLocalizedDescriptionKey: $0] })
+    }
+    return reply
+}
+
+/// 在同一串行队列中查询并按需清倒废纸篓，保留 Finder 原始错误码。
+/// - Parameter empty: 是否在预检成功且非空后清倒。
+/// - Returns: 调用方需使用 free() 释放的 JSON 字符串指针，序列化失败时为 nil。
+private func performTrashOperation(empty: Bool) -> UnsafeMutablePointer<CChar>? {
+    return trashEventQueue.sync {
+        autoreleasepool {
+            var result: [String: Any] = ["success": false, "itemCount": -1, "totalSize": -1]
+            if empty { result["alreadyEmpty"] = false }
+            do {
+                // 缺失或不可解析的计数不能当作空桶，也不能继续清倒。
+                let reply = try sendFinderTrashEvent(empty: false)
+                guard let count = reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?
+                    .coerce(toDescriptorType: DescType(typeSInt32))?.int32Value, count >= 0 else {
+                    throw NSError(domain: NSOSStatusErrorDomain, code: Int(errAECoercionFail))
+                }
+                result["itemCount"] = count
+                if empty {
+                    result["alreadyEmpty"] = count == 0
+                    if count > 0 { _ = try sendFinderTrashEvent(empty: true) }
+                }
+                result["success"] = true
+            } catch let error as NSError {
+                // 包括自动化权限拒绝 (-1743)、取消和超时，供宿主区分处理。
+                result["errorNumber"] = error.code
+                result["error"] = error.localizedDescription
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: result),
+                  let json = String(data: data, encoding: .utf8) else { return nil }
+            return strdup(json)
+        }
+    }
+}
+
+/// 查询所有卷的废纸篓项目总数。
+/// - Returns: 调用方需使用 free() 释放的 JSON 字符串指针。
+@_cdecl("queryTrash")
+public func queryTrash() -> UnsafeMutablePointer<CChar>? {
+    return performTrashOperation(empty: false)
+}
+
+/// 请求 Finder 清倒废纸篓，不修改系统确认偏好。
+/// - Parameter noConfirmation: 仅为兼容跨平台接口而保留。
+/// - Returns: 调用方需使用 free() 释放的 JSON 字符串指针。
+@_cdecl("emptyTrash")
+public func emptyTrash(_ noConfirmation: Int32) -> UnsafeMutablePointer<CChar>? {
+    return performTrashOperation(empty: true)
 }
 
 // MARK: - Helper Functions (Utilities)

@@ -7757,6 +7757,347 @@ Napi::Value HideNativeWindowForScreenshot(const Napi::CallbackInfo& info) {
     }
     return Napi::Boolean::New(env, ready);
 }
+
+/**
+ * RAII 方式管理工作线程上的 COM 单元初始化与反初始化。
+ */
+struct ComApartmentGuard {
+    HRESULT initHr;
+    bool initialized;
+
+    ComApartmentGuard() : initHr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {
+        initialized = (initHr == S_OK || initHr == S_FALSE);
+    }
+
+    ~ComApartmentGuard() {
+        if (initialized) {
+            CoUninitialize();
+        }
+    }
+};
+
+/**
+ * 将 Windows HRESULT 格式化为可读的 UTF-8 错误信息。
+ * @param hr Windows 接口返回的 HRESULT 错误码。
+ * @returns UTF-8 错误文本；系统无对应描述时返回十六进制 HRESULT。
+ */
+static std::string FormatWin32HresultMessage(HRESULT hr) {
+    LPWSTR messageBuffer = nullptr;
+    const DWORD flags =
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD length = FormatMessageW(
+        flags,
+        nullptr,
+        static_cast<DWORD>(hr),
+        0,
+        reinterpret_cast<LPWSTR>(&messageBuffer),
+        0,
+        nullptr
+    );
+
+    std::string formatted;
+    if (length > 0 && messageBuffer != nullptr) {
+        std::wstring wide(messageBuffer, length);
+        while (!wide.empty() &&
+               (wide.back() == L'\r' || wide.back() == L'\n' || wide.back() == L' ' || wide.back() == L'\t')) {
+            wide.pop_back();
+        }
+        formatted = WideToUtf8String(wide);
+    }
+    if (messageBuffer != nullptr) {
+        LocalFree(messageBuffer);
+    }
+
+    if (!formatted.empty()) {
+        return formatted;
+    }
+
+    char hexBuf[32];
+    std::snprintf(hexBuf, sizeof(hexBuf), "HRESULT 0x%08X", static_cast<unsigned int>(static_cast<uint32_t>(hr)));
+    return std::string(hexBuf);
+}
+
+/**
+ * 在后台线程查询所有驱动器回收站的总项目数和占用字节数。
+ */
+class QueryTrashWorker : public Napi::AsyncWorker {
+public:
+    /**
+     * 构造 Windows 回收站查询后台任务。
+     * @param env 当前 Node-API 环境。
+     * @param deferred 用于回传结果的 Promise Deferred。
+     * @returns 无返回值。
+     */
+    QueryTrashWorker(Napi::Env env, Napi::Promise::Deferred deferred)
+        : Napi::AsyncWorker(env), deferred_(deferred) {}
+
+    /**
+     * 在后台线程初始化 COM 并调用 SHQueryRecycleBinW。
+     * @returns 无返回值。
+     */
+    void Execute() override {
+        // SHQueryRecycleBinW 依赖当前线程已初始化 COM 单元。
+        ComApartmentGuard com;
+        if (FAILED(com.initHr) && com.initHr != RPC_E_CHANGED_MODE) {
+            hr_ = com.initHr;
+            error_ = FormatWin32HresultMessage(hr_);
+            return;
+        }
+
+        SHQUERYRBINFO rbInfo{};
+        rbInfo.cbSize = sizeof(SHQUERYRBINFO);
+        hr_ = SHQueryRecycleBinW(nullptr, &rbInfo);
+        if (SUCCEEDED(hr_)) {
+            itemCount_ = rbInfo.i64NumItems;
+            totalSize_ = rbInfo.i64Size;
+        } else {
+            error_ = FormatWin32HresultMessage(hr_);
+        }
+    }
+
+    /**
+     * 在 JS 线程构造查询结果对象并兑现 Promise。
+     * @returns 无返回值。
+     */
+    void OnOK() override {
+        const bool ok = SUCCEEDED(hr_);
+        Napi::Object result = Napi::Object::New(Env());
+        result.Set("success", Napi::Boolean::New(Env(), ok));
+        result.Set("itemCount", Napi::Number::New(Env(), ok ? static_cast<double>(itemCount_) : -1));
+        result.Set("totalSize", Napi::Number::New(Env(), ok ? static_cast<double>(totalSize_) : -1));
+        result.Set("hresult", Napi::Number::New(Env(), static_cast<double>(static_cast<uint32_t>(hr_))));
+        if (!ok) {
+            ZLOG_WARN("trash", "queryTrash failed: hresult=0x%08X (%s)",
+                      static_cast<unsigned int>(static_cast<uint32_t>(hr_)), error_.c_str());
+            result.Set("error", Napi::String::New(Env(), error_));
+        }
+        deferred_.Resolve(result);
+    }
+
+    /**
+     * 后台任务异常时拒绝查询 Promise。
+     * @param error 后台任务捕获到的异常。
+     * @returns 无返回值。
+     */
+    void OnError(const Napi::Error& error) override {
+        ZLOG_ERROR("trash", "queryTrash worker rejected: %s", error.Message().c_str());
+        deferred_.Reject(error.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    HRESULT hr_ = E_UNEXPECTED;
+    long long itemCount_ = -1;
+    long long totalSize_ = -1;
+    std::string error_;
+};
+
+/**
+ * 在后台线程静默清空 Windows 回收站，避免阻塞 Electron 主进程或弹出控制台窗口。
+ */
+class EmptyTrashWorker : public Napi::AsyncWorker {
+public:
+    /**
+     * 构造 Windows 回收站清空后台任务。
+     * @param env 当前 Node-API 环境。
+     * @param deferred 用于回传结果的 Promise Deferred。
+     * @param noConfirmation 是否传 SHERB_NOCONFIRMATION 跳过系统确认框。
+     * @param noProgressUi 是否传 SHERB_NOPROGRESSUI 隐藏原生进度框。
+     * @param noSound 是否传 SHERB_NOSOUND 禁用系统音效。
+     * @returns 无返回值。
+     */
+    EmptyTrashWorker(
+        Napi::Env env,
+        Napi::Promise::Deferred deferred,
+        bool noConfirmation,
+        bool noProgressUi,
+        bool noSound
+    )
+        : Napi::AsyncWorker(env),
+          deferred_(deferred),
+          noConfirmation_(noConfirmation),
+          noProgressUi_(noProgressUi),
+          noSound_(noSound) {}
+
+    /**
+     * 在后台线程初始化 COM、预查空态并调用 SHEmptyRecycleBinW。
+     * @returns 无返回值。
+     */
+    void Execute() override {
+        // SHEmptyRecycleBinW 需要 STA COM 环境；RPC_E_CHANGED_MODE 表示线程已有其他模式。
+        ComApartmentGuard com;
+        if (FAILED(com.initHr) && com.initHr != RPC_E_CHANGED_MODE) {
+            hr_ = com.initHr;
+            error_ = FormatWin32HresultMessage(hr_);
+            return;
+        }
+
+        // 清空前先查询项目数与大小：为空时直接短路返回，规避 SHEmptyRecycleBinW 的 E_UNEXPECTED 历史特性。
+        SHQUERYRBINFO beforeInfo{};
+        beforeInfo.cbSize = sizeof(SHQUERYRBINFO);
+        const HRESULT queryHr = SHQueryRecycleBinW(nullptr, &beforeInfo);
+        if (SUCCEEDED(queryHr)) {
+            itemCount_ = beforeInfo.i64NumItems;
+            totalSize_ = beforeInfo.i64Size;
+            if (beforeInfo.i64NumItems == 0) {
+                hr_ = S_OK;
+                alreadyEmpty_ = true;
+                return;
+            }
+        }
+
+        DWORD flags = 0;
+        if (noConfirmation_) flags |= SHERB_NOCONFIRMATION;
+        if (noProgressUi_) flags |= SHERB_NOPROGRESSUI;
+        if (noSound_) flags |= SHERB_NOSOUND;
+
+        hr_ = SHEmptyRecycleBinW(nullptr, nullptr, flags);
+        if (hr_ == E_UNEXPECTED) {
+            // 并发场景下回收站在查询与清空之间已变空时，复查并按已空成功处理。
+            SHQUERYRBINFO afterInfo{};
+            afterInfo.cbSize = sizeof(SHQUERYRBINFO);
+            if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &afterInfo)) && afterInfo.i64NumItems == 0) {
+                hr_ = S_OK;
+                alreadyEmpty_ = true;
+                return;
+            }
+        }
+
+        if (FAILED(hr_)) {
+            error_ = FormatWin32HresultMessage(hr_);
+        }
+    }
+
+    /**
+     * 在 JS 线程构造清空结果对象并兑现 Promise。
+     * @returns 无返回值。
+     */
+    void OnOK() override {
+        const bool ok = SUCCEEDED(hr_);
+        if (ok) {
+            ZLOG_INFO("trash", "emptyTrash ok (alreadyEmpty=%d, items=%lld, bytes=%lld)",
+                      alreadyEmpty_ ? 1 : 0, itemCount_, totalSize_);
+        } else {
+            ZLOG_WARN("trash", "emptyTrash failed: hresult=0x%08X (%s)",
+                      static_cast<unsigned int>(static_cast<uint32_t>(hr_)), error_.c_str());
+        }
+
+        Napi::Object result = Napi::Object::New(Env());
+        result.Set("success", Napi::Boolean::New(Env(), ok));
+        result.Set("alreadyEmpty", Napi::Boolean::New(Env(), alreadyEmpty_));
+        result.Set("itemCount", Napi::Number::New(Env(), static_cast<double>(itemCount_)));
+        result.Set("totalSize", Napi::Number::New(Env(), static_cast<double>(totalSize_)));
+        result.Set("hresult", Napi::Number::New(Env(), static_cast<double>(static_cast<uint32_t>(hr_))));
+        if (!ok) {
+            result.Set("error", Napi::String::New(Env(), error_));
+        }
+        deferred_.Resolve(result);
+    }
+
+    /**
+     * 后台任务异常时拒绝清空 Promise。
+     * @param error 后台任务捕获到的异常。
+     * @returns 无返回值。
+     */
+    void OnError(const Napi::Error& error) override {
+        ZLOG_ERROR("trash", "emptyTrash worker rejected: %s", error.Message().c_str());
+        deferred_.Reject(error.Value());
+    }
+
+private:
+    Napi::Promise::Deferred deferred_;
+    bool noConfirmation_ = true;
+    bool noProgressUi_ = true;
+    bool noSound_ = false;
+    HRESULT hr_ = E_UNEXPECTED;
+    bool alreadyEmpty_ = false;
+    long long itemCount_ = -1;
+    long long totalSize_ = -1;
+    std::string error_;
+};
+
+/**
+ * 读取可选布尔选项，缺失或 null 时沿用默认值。
+ * @param env 当前 N-API 环境。
+ * @param options 传入的选项对象。
+ * @param name 选项字段名。
+ * @param defaultValue 字段未提供时的默认值。
+ * @param output 输出解析后的布尔值。
+ * @returns 校验成功返回 true，类型非法时抛出 TypeError 并返回 false。
+ */
+static bool ReadOptionalBoolean(
+    Napi::Env env,
+    const Napi::Object& options,
+    const char* name,
+    bool defaultValue,
+    bool* output
+) {
+    Napi::Value value = options.Get(name);
+    if (value.IsUndefined() || value.IsNull()) {
+        *output = defaultValue;
+        return true;
+    }
+    if (!value.IsBoolean()) {
+        Napi::TypeError::New(env, std::string(name) + " must be a boolean")
+            .ThrowAsJavaScriptException();
+        return false;
+    }
+    *output = value.As<Napi::Boolean>().Value();
+    return true;
+}
+
+/**
+ * 检测 Windows 原生回收站能力是否可用。
+ * @param info Node-API 调用上下文。
+ * @returns Windows 原生模块已内置 SHQueryRecycleBinW / SHEmptyRecycleBinW，恒返回 true。
+ */
+Napi::Value IsTrashSupported(const Napi::CallbackInfo& info) {
+    return Napi::Boolean::New(info.Env(), true);
+}
+
+/**
+ * 异步查询 Windows 回收站的项目数量与占用空间。
+ * @param info Node-API 调用上下文。
+ * @returns 解析为查询结果对象的 Promise。
+ */
+Napi::Value QueryTrash(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+    auto* worker = new QueryTrashWorker(env, deferred);
+    worker->Queue();
+    return deferred.Promise();
+}
+
+/**
+ * 异步清空 Windows 回收站。
+ * @param info 可选传入 `{ noConfirmation, noProgressUi, noSound }` 选项对象。
+ * @returns 解析为清空结果对象的 Promise。
+ * @throws 传入非对象参数或布尔选项类型错误时抛出 TypeError。
+ */
+Napi::Value EmptyTrash(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    bool noConfirmation = true;
+    bool noProgressUi = true;
+    bool noSound = false;
+
+    if (info.Length() > 0 && !info[0].IsUndefined() && !info[0].IsNull()) {
+        if (!info[0].IsObject() || info[0].IsArray()) {
+            Napi::TypeError::New(env, "options must be an object").ThrowAsJavaScriptException();
+            return env.Undefined();
+        }
+        Napi::Object options = info[0].As<Napi::Object>();
+        if (!ReadOptionalBoolean(env, options, "noConfirmation", true, &noConfirmation) ||
+            !ReadOptionalBoolean(env, options, "noProgressUi", true, &noProgressUi) ||
+            !ReadOptionalBoolean(env, options, "noSound", false, &noSound)) {
+            return env.Undefined();
+        }
+    }
+
+    Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+    auto* worker = new EmptyTrashWorker(env, deferred, noConfirmation, noProgressUi, noSound);
+    worker->Queue();
+    return deferred.Promise();
+}
 } // namespace
 
 /**
@@ -7831,6 +8172,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     // 读取指定浏览器窗口的当前 URL
     exports.Set("readBrowserWindowUrl", Napi::Function::New(env, ReadBrowserWindowUrl));
     exports.Set("launchViaExplorer", Napi::Function::New(env, LaunchViaExplorer));
+    exports.Set("isTrashSupported", Napi::Function::New(env, IsTrashSupported));
+    exports.Set("queryTrash", Napi::Function::New(env, QueryTrash));
+    exports.Set("emptyTrash", Napi::Function::New(env, EmptyTrash));
     exports.Set("getSelectedContent", Napi::Function::New(env, GetSelectedContent));
     exports.Set("launchCuiShell", Napi::Function::New(env, LaunchCuiShell));
     // Provider 桥接：让原生层（任意 native 线程）调用 JS 侧注册的方法
